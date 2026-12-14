@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { callOpenRouter, OpenRouterEmptyError } from './client.js';
+import {
+  callOpenRouter,
+  getTokensUsed,
+  OpenRouterEmptyError,
+  OpenRouterTimeBudgetError,
+} from './client.js';
 import type { OpenRouterConfig, ChatMessage } from './client.js';
 import { logger } from '../utils/logger.js';
 
@@ -641,7 +646,7 @@ describe('callOpenRouter', () => {
       return JSON.parse(fetchCall[1].body as string) as Record<string, unknown>;
     }
 
-    it('retries empty + finish_reason length with doubled max_tokens and reasoning exclusion', async () => {
+    it('retries empty + finish_reason length with doubled max_tokens and a lowered effort (never reasoning exclusion)', async () => {
       mockFetch
         .mockResolvedValueOnce(mockResponse(emptyLengthBody))
         .mockResolvedValueOnce(mockResponse(successBody));
@@ -667,7 +672,7 @@ describe('callOpenRouter', () => {
 
       const retryBody = requestBodyOfCall(1);
       expect(retryBody.max_tokens).toBe(4000);
-      expect(retryBody.reasoning).toEqual({ exclude: true, effort: 'low' });
+      expect(retryBody.reasoning).toEqual({ effort: 'low' });
     });
 
     it('throws OpenRouterEmptyError with diagnostics after 4 empty length attempts', async () => {
@@ -715,7 +720,7 @@ describe('callOpenRouter', () => {
 
       const retryBody = requestBodyOfCall(1);
       expect(retryBody.max_tokens).toBe(4000);
-      expect(retryBody.reasoning).toEqual({ exclude: true, effort: 'low' });
+      expect(retryBody.reasoning).toEqual({ effort: 'low' });
     });
 
     it('includes reasoning presence and length in the error diagnostics', async () => {
@@ -849,7 +854,7 @@ describe('callOpenRouter', () => {
       expect(mockFetch).toHaveBeenCalledTimes(3);
 
       const secondBody = requestBodyOfCall(1);
-      expect(secondBody.reasoning).toEqual({ exclude: true, effort: 'low' });
+      expect(secondBody.reasoning).toEqual({ effort: 'low' });
       expect(secondBody.max_tokens).toBe(4000);
 
       const thirdBody = requestBodyOfCall(2);
@@ -978,7 +983,7 @@ describe('callOpenRouter', () => {
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
-    it('lowers a configured effort to low with exclusion on an empty-content retry', async () => {
+    it('lowers a configured effort to low on an empty-content retry', async () => {
       mockFetch
         .mockResolvedValueOnce(mockResponse(emptyLengthBody))
         .mockResolvedValueOnce(mockResponse(successBody));
@@ -992,7 +997,7 @@ describe('callOpenRouter', () => {
 
       expect(requestBodyOfCall(0).reasoning).toEqual({ effort: 'high' });
       const retryBody = requestBodyOfCall(1);
-      expect(retryBody.reasoning).toEqual({ exclude: true, effort: 'low' });
+      expect(retryBody.reasoning).toEqual({ effort: 'low' });
       expect(retryBody.max_tokens).toBe(4000);
       expect(retryBody.provider).toEqual({ sort: 'throughput', allow_fallbacks: true });
     });
@@ -1019,7 +1024,7 @@ describe('callOpenRouter', () => {
         await promise;
 
         expect(requestBodyOfCall(0).reasoning).toEqual({ effort: configured });
-        expect(requestBodyOfCall(1).reasoning).toEqual({ exclude: true, effort: expected });
+        expect(requestBodyOfCall(1).reasoning).toEqual({ effort: expected });
       }
     );
 
@@ -1036,7 +1041,7 @@ describe('callOpenRouter', () => {
         await vi.runAllTimersAsync();
         await promise;
 
-        expect(requestBodyOfCall(1).reasoning).toEqual({ exclude: true, effort: 'low' });
+        expect(requestBodyOfCall(1).reasoning).toEqual({ effort: 'low' });
       }
     );
 
@@ -1081,7 +1086,7 @@ describe('callOpenRouter', () => {
       await vi.runAllTimersAsync();
       await promise;
 
-      expect(requestBodyOfCall(1).reasoning).toEqual({ exclude: true, effort: 'none' });
+      expect(requestBodyOfCall(1).reasoning).toEqual({ effort: 'none' });
     });
 
     it('returns only message content — reasoning output never reaches the parsed text', async () => {
@@ -1108,6 +1113,264 @@ describe('callOpenRouter', () => {
 
       expect(result.content).toBe('[{"file":"a.ts","line":1}]');
       expect(result.content).not.toContain('leak.ts');
+    });
+  });
+
+  describe('v0.7 time budget, body timeout and token accounting', () => {
+    function abortError(): DOMException {
+      return new DOMException('This operation was aborted', 'AbortError');
+    }
+
+    /** fetch that never answers until its signal aborts. */
+    function hangUntilAborted(_url: unknown, init?: RequestInit): Promise<Response> {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(abortError()));
+      });
+    }
+
+    /**
+     * fetch whose headers arrive at once (as OpenRouter's keep-alive
+     * whitespace makes them) but whose body never completes unless aborted.
+     */
+    function headersThenHangingBody(_url: unknown, init?: RequestInit): Promise<Response> {
+      const hang = (): Promise<never> =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(abortError()));
+        });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: hang,
+        text: hang,
+      } as unknown as Response);
+    }
+
+    function emptyLengthBody(totalTokens: number): object {
+      return {
+        id: 'gen-empty',
+        choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }],
+        usage: { prompt_tokens: totalTokens - 100, completion_tokens: 100, total_tokens: totalTokens },
+      };
+    }
+
+    function delayedResponse(body: object, delayMs: number): () => Promise<Response> {
+      return () =>
+        new Promise((resolve) => setTimeout(() => resolve(mockResponse(body)), delayMs));
+    }
+
+    it('times out a response whose headers arrived but whose body never completes', async () => {
+      mockFetch.mockImplementation(headersThenHangingBody);
+
+      const promise = callOpenRouter(defaultConfig, 'slow-model', defaultMessages, 1000, 0.3, {
+        maxTimeoutRetries: 0,
+      });
+      const assertion = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+
+      await vi.advanceTimersByTimeAsync(defaultConfig.timeoutMs);
+      await assertion;
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('also times out the error-body read of a non-2xx response', async () => {
+      mockFetch.mockImplementation((url: unknown, init?: RequestInit) =>
+        headersThenHangingBody(url, init).then(
+          (r) => ({ ...r, ok: false, status: 503, text: r.text }) as unknown as Response
+        )
+      );
+
+      const promise = callOpenRouter(defaultConfig, 'slow-model', defaultMessages, 1000, 0.3, {
+        maxTimeoutRetries: 0,
+      });
+      const assertion = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+
+      await vi.advanceTimersByTimeAsync(defaultConfig.timeoutMs);
+      await assertion;
+    });
+
+    it('stops retrying empty responses once the total budget cannot fit the next backoff', async () => {
+      // Each attempt takes 4s and comes back empty. Budget 10s:
+      // attempt 1 (0–4s) → 1s backoff → attempt 2 (5–9s) → a 2s backoff no
+      // longer fits the remaining 1s → fail, without a 3rd request.
+      mockFetch.mockImplementation(delayedResponse(emptyLengthBody(1000), 4000));
+
+      const promise = callOpenRouter(defaultConfig, 'xiaomi/slow', defaultMessages, 8000, 0.3, {
+        totalTimeoutMs: 10000,
+      });
+      const assertion = expect(promise).rejects.toBeInstanceOf(OpenRouterTimeBudgetError);
+
+      await vi.advanceTimersByTimeAsync(10000);
+      await assertion;
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      const error = await promise.catch((e: unknown) => e);
+      expect((error as Error).message).toContain('total timeout (10000ms) after 2 attempts');
+      expect((error as Error).message).toContain('last error: OpenRouter returned empty response');
+      // Both empty attempts were billed.
+      expect(getTokensUsed(error)).toBe(2000);
+    });
+
+    it('shrinks the attempt timeout to the remaining budget and fails without a retry', async () => {
+      mockFetch.mockImplementation(hangUntilAborted);
+
+      const promise = callOpenRouter(
+        { ...defaultConfig, timeoutMs: 600000 },
+        'stuck-model',
+        defaultMessages,
+        1000,
+        0.3,
+        { totalTimeoutMs: 5000 }
+      );
+      const assertion = expect(promise).rejects.toBeInstanceOf(OpenRouterTimeBudgetError);
+
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      // The budget-cut timeout is final — no timeout retry.
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('a call that fits its budget behaves exactly as before', async () => {
+      mockFetch
+        .mockResolvedValueOnce(mockResponse(emptyLengthBody(8100)))
+        .mockResolvedValueOnce(mockResponse(successBody));
+
+      const promise = callOpenRouter(defaultConfig, 'model', defaultMessages, 8000, 0.3, {
+        totalTimeoutMs: 600000,
+      });
+      await vi.runAllTimersAsync();
+
+      await expect(promise).resolves.toMatchObject({ content: 'Looks good!' });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('sums the tokens of every attempt into a successful result', async () => {
+      mockFetch
+        .mockResolvedValueOnce(mockResponse(emptyLengthBody(8100)))
+        .mockResolvedValueOnce(mockResponse(successBody));
+
+      const promise = callOpenRouter(defaultConfig, 'model', defaultMessages, 8000);
+      await vi.runAllTimersAsync();
+
+      // 8100 (empty attempt) + 15 (successful attempt)
+      expect((await promise).tokensUsed).toBe(8115);
+    });
+
+    it('attaches the tokens of every attempt to the final error', async () => {
+      mockFetch.mockImplementation(async () => mockResponse(emptyLengthBody(500)));
+
+      const promise = callOpenRouter(defaultConfig, 'model', defaultMessages, 8000);
+      const caught = promise.catch((e: unknown) => e);
+      await vi.runAllTimersAsync();
+
+      const error = await caught;
+      expect(error).toBeInstanceOf(OpenRouterEmptyError);
+      expect(getTokensUsed(error)).toBe(4 * 500);
+    });
+
+    it('getTokensUsed returns 0 for errors without a count and for non-errors', () => {
+      expect(getTokensUsed(new Error('x'))).toBe(0);
+      expect(getTokensUsed('x')).toBe(0);
+      expect(getTokensUsed(undefined)).toBe(0);
+    });
+
+    it('treats empty content + stop as a failure when usage reports reasoning tokens', async () => {
+      // Without the reasoning text (e.g. omitted by the provider) this used to
+      // read as a legitimate "nothing to report" completion.
+      const hiddenReasoningBody = {
+        id: 'gen-hidden',
+        choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 900,
+          total_tokens: 1000,
+          completion_tokens_details: { reasoning_tokens: 900 },
+        },
+      };
+      mockFetch.mockImplementation(async () => mockResponse(hiddenReasoningBody));
+
+      const promise = callOpenRouter(defaultConfig, 'model', defaultMessages, 8000);
+      const caught = promise.catch((e: unknown) => e);
+      await vi.runAllTimersAsync();
+
+      const error = await caught;
+      expect(error).toBeInstanceOf(OpenRouterEmptyError);
+      expect((error as Error).message).toContain('reasoning_tokens=900');
+      expect(mockFetch).toHaveBeenCalledTimes(4);
+    });
+
+    it('still accepts empty content + stop with zero reasoning tokens as a legitimate empty completion', async () => {
+      mockFetch.mockResolvedValueOnce(
+        mockResponse({
+          id: 'gen-legit',
+          choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 1,
+            total_tokens: 101,
+            completion_tokens_details: { reasoning_tokens: 0 },
+          },
+        })
+      );
+
+      const result = await callOpenRouter(defaultConfig, 'model', defaultMessages, 8000);
+      expect(result).toMatchObject({ content: '', emptyReason: 'stop' });
+    });
+
+    it('classifies a 200 carrying only an error body by its embedded code and retries it', async () => {
+      mockFetch
+        .mockResolvedValueOnce(
+          mockResponse({ id: 'gen-err', error: { code: 502, message: 'Provider returned error' } })
+        )
+        .mockResolvedValueOnce(mockResponse(successBody));
+
+      const promise = callOpenRouter(defaultConfig, 'model', defaultMessages, 1000);
+      await vi.runAllTimersAsync();
+
+      await expect(promise).resolves.toMatchObject({ content: 'Looks good!' });
+      expect(logger.warn).toHaveBeenCalledWith(
+        'OpenRouter retryable error 502, retrying...',
+        expect.objectContaining({ model: 'model' })
+      );
+    });
+
+    it('fails fast on a 200 carrying a non-retryable error body', async () => {
+      mockFetch.mockResolvedValueOnce(
+        mockResponse({ id: 'gen-err', error: { code: 400, message: 'bad input' } })
+      );
+
+      await expect(
+        callOpenRouter(defaultConfig, 'model', defaultMessages, 1000)
+      ).rejects.toThrow('OpenRouter API error 400: bad input');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('names the model, the attempt duration and the next effort in empty-retry warnings', async () => {
+      mockFetch
+        .mockResolvedValueOnce(mockResponse(emptyLengthBody(8100)))
+        .mockResolvedValueOnce(mockResponse(successBody));
+
+      const promise = callOpenRouter(defaultConfig, 'xiaomi/mimo', defaultMessages, 8000, 0.3, {
+        reasoningEffort: 'medium',
+        totalTimeoutMs: 600000,
+      });
+      await vi.runAllTimersAsync();
+      await promise;
+
+      expect(logger.warn).toHaveBeenCalledWith(
+        'OpenRouter returned empty content, retrying with adjusted request',
+        expect.objectContaining({
+          model: 'xiaomi/mimo',
+          attempt: 1,
+          maxAttempts: 4,
+          attemptDurationMs: expect.any(Number),
+          remainingBudgetMs: expect.any(Number),
+          nextMaxTokens: 16000,
+          nextReasoningEffort: 'low',
+        })
+      );
     });
   });
 });

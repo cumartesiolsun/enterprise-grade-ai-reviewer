@@ -2,7 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { ScannerResult } from './scanner.js';
 import type { JudgeConfig, InlineFinding } from './judge.js';
 
-vi.mock('../openrouter/client.js', () => ({
+vi.mock('../openrouter/client.js', async (importOriginal) => ({
+  // Keep the real error helpers (getTokensUsed); only the network call is mocked.
+  ...(await importOriginal<typeof import('../openrouter/client.js')>()),
   callOpenRouter: vi.fn(),
 }));
 
@@ -166,7 +168,11 @@ describe('runJudge', () => {
   });
 
   it('forwards reasoning effort and provider sort to callOpenRouter', async () => {
-    const config = makeConfig({ reasoningEffort: 'high', providerSort: 'throughput' });
+    const config = makeConfig({
+      reasoningEffort: 'high',
+      providerSort: 'throughput',
+      totalTimeoutMs: 1200000,
+    });
     mockedCallOpenRouter.mockResolvedValueOnce({
       content: 'Summary review output',
       tokensUsed: 250,
@@ -185,6 +191,7 @@ describe('runJudge', () => {
         reasoningEffort: 'high',
         providerSort: 'throughput',
         emptyRetryEffort: 'medium',
+        totalTimeoutMs: 1200000,
       },
     );
   });
@@ -399,6 +406,19 @@ describe('runJudge', () => {
     expect(result.error).toBe('OpenRouter API error 500: Internal Server Error');
     expect(result.output).toContain('Review aggregation failed');
     expect(result.tokensUsed).toBe(0);
+  });
+
+  it('reports the tokens a failed judge call still billed', async () => {
+    const config = makeConfig({ reviewMode: 'summary' });
+    const error = Object.assign(new Error('OpenRouter returned empty response'), {
+      tokensUsed: 96000,
+    });
+    mockedCallOpenRouter.mockRejectedValueOnce(error);
+
+    const result = await runJudge(config, [makeSuccessfulScanner()], 'mock diff content');
+
+    expect(result.success).toBe(false);
+    expect(result.tokensUsed).toBe(96000);
   });
 
   it('handles callOpenRouter throwing a non-Error gracefully', async () => {

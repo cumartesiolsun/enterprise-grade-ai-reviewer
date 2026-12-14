@@ -10,7 +10,7 @@ import type {
   ProviderSort,
   ReasoningEffort,
 } from '../openrouter/client.js';
-import { callOpenRouter } from '../openrouter/client.js';
+import { callOpenRouter, getTokensUsed } from '../openrouter/client.js';
 import type { ScannerRole } from './prompts.js';
 import { buildScannerSystemPrompt, buildScannerUserPrompt } from './prompts.js';
 import { logger } from '../utils/logger.js';
@@ -44,6 +44,11 @@ export interface ScannerResult {
   error?: string | undefined;
   /** Absent means a regular scanner from the main parallel pass. */
   origin?: ScannerOrigin | undefined;
+  /**
+   * True when an OK result stopped at the token limit (finish_reason=length):
+   * its findings are usable but possibly incomplete.
+   */
+  truncated?: boolean | undefined;
 }
 
 export interface ScannerConfig {
@@ -71,6 +76,40 @@ export interface ScannerConfig {
   providerSort?: ProviderSort | undefined;
   /** Effort cap for empty-content retries; undefined keeps the client default ('low'). */
   emptyRetryEffort?: ReasoningEffort | undefined;
+  /**
+   * Wall-clock budget for each scanner call made with this config, retries
+   * included (`scanner-timeout-ms`). Undefined means no budget.
+   */
+  totalTimeoutMs?: number | undefined;
+}
+
+/** Interval of the "which scanners are still running" progress log. */
+export const SCANNER_HEARTBEAT_INTERVAL_MS = 30000;
+
+/** Scanner calls currently in flight, for the progress heartbeat. */
+const inFlight = new Map<number, { model: string; role: ScannerRole; startedAt: number }>();
+let nextInFlightId = 0;
+
+/**
+ * Log every `intervalMs` which scanner calls (regular, rescue, judge scan) are
+ * still running and for how long — with many parallel models this is the only
+ * way to see which one a slow run is waiting for. Returns a stop function.
+ */
+export function startScannerHeartbeat(
+  intervalMs: number = SCANNER_HEARTBEAT_INTERVAL_MS
+): () => void {
+  const timer = setInterval(() => {
+    if (inFlight.size === 0) return;
+    const now = Date.now();
+    logger.info('Scanner progress', {
+      pending: [...inFlight.values()].map(
+        (s) => `${s.model} (${s.role}, ${Math.round((now - s.startedAt) / 1000)}s)`
+      ),
+    });
+  }, intervalMs);
+  // Never keep the process alive just for progress logging.
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 /** Internal options for a single scanner call (rescue / judge-scan variants). */
@@ -102,6 +141,9 @@ async function runSingleScanner(
 
   logger.info(`Scanner started: ${reportedModel}`, { role, ...originProps });
 
+  const inFlightId = nextInFlightId++;
+  inFlight.set(inFlightId, { model: reportedModel, role, startedAt: Date.now() });
+
   try {
     const messages: ChatMessage[] = [
       { role: 'system', content: buildScannerSystemPrompt(config.language, role) },
@@ -118,6 +160,7 @@ async function runSingleScanner(
         reasoningEffort: config.reasoningEffort,
         providerSort: config.providerSort,
         emptyRetryEffort: config.emptyRetryEffort,
+        totalTimeoutMs: config.totalTimeoutMs,
       }
     );
 
@@ -157,6 +200,8 @@ async function runSingleScanner(
 
     const status: ScannerStatus =
       trimmed === 'NO_FINDINGS' || trimmed.length === 0 ? 'SKIPPED' : 'OK';
+    // Partial findings stay usable, but the cut must stay visible.
+    const truncatedProps = status === 'OK' && finishReason === 'length' ? { truncated: true } : {};
 
     logger.info(`Scanner finished: ${reportedModel}`, {
       role,
@@ -164,6 +209,7 @@ async function runSingleScanner(
       tokensUsed,
       durationMs,
       outputLength: content.length,
+      ...truncatedProps,
       ...originProps,
     });
 
@@ -175,6 +221,7 @@ async function runSingleScanner(
       durationMs,
       success: true,
       status,
+      ...truncatedProps,
       ...originProps,
     };
   } catch (error) {
@@ -194,13 +241,16 @@ async function runSingleScanner(
       model: reportedModel,
       role,
       output: '',
-      tokensUsed: 0,
+      // A failed call still billed every attempt that returned a body.
+      tokensUsed: getTokensUsed(error),
       durationMs,
       success: false,
       status: 'FAILED',
       error: errorMessage,
       ...originProps,
     };
+  } finally {
+    inFlight.delete(inFlightId);
   }
 }
 
@@ -346,16 +396,26 @@ export async function runScanners(
 }
 
 /**
+ * Minimum max_tokens for the judge scan. It runs at the judge's (high) effort,
+ * and budget-based models reserve effort × max_tokens for reasoning (high ≈
+ * 80%): on the 8000 scanner default only ~1600 tokens would remain for the
+ * review, so the first attempt routinely came back empty and the retry grew
+ * the budget to 16000 anyway. Starting there skips that wasted attempt.
+ */
+export const JUDGE_SCAN_MIN_MAX_TOKENS = 16000;
+
+/**
  * Run the judge model as an ISOLATED scanner-style pass over the diff.
  *
  * The aggregation judge must stay a pure verifier; a model cannot be an honest
  * referee of its own in-prompt findings, so the judge model's own scan is
  * isolated in its own call and treated like any other scanner source.
  *
- * Uses the scanner system prompt for `role` and the scanner token budget from
- * `config.maxTokens` — NOT the judge budget. Reasoning effort, provider sort
- * and the empty-retry effort cap also come from `config`, so callers pass a
- * config carrying the judge's settings.
+ * Uses the scanner system prompt for `role` and the token budget from
+ * `config.maxTokens` — NOT the judge budget. Reasoning effort, provider sort,
+ * the empty-retry effort cap and the time budget also come from `config`, so
+ * callers pass a config carrying the judge's settings (index.ts raises its
+ * maxTokens to JUDGE_SCAN_MIN_MAX_TOKENS).
  */
 export async function runJudgeScan(
   config: ScannerConfig,

@@ -67,6 +67,10 @@ export interface ActionInputs {
   maxFiles: number;
   maxChars: number;
   timeoutMs: number;
+  /** Wall-clock budget per scanner call (regular, rescue, judge scan), retries included. */
+  scannerTimeoutMs: number;
+  /** Wall-clock budget for the aggregation judge call, retries included. */
+  judgeTimeoutMs: number;
   maxTokensScanner: number;
   maxTokensJudge: number;
   commentMarker: string;
@@ -485,6 +489,14 @@ export function parseInputs(env: Record<string, string | undefined>): ActionInpu
     maxFiles: parsePositiveInt('max-files', getInput(env, 'max-files', '10')),
     maxChars: parsePositiveInt('max-chars', getInput(env, 'max-chars', '80000')),
     timeoutMs: parsePositiveInt('timeout-ms', getInput(env, 'timeout-ms', '600000')),
+    scannerTimeoutMs: parsePositiveInt(
+      'scanner-timeout-ms',
+      getInput(env, 'scanner-timeout-ms', '600000')
+    ),
+    judgeTimeoutMs: parsePositiveInt(
+      'judge-timeout-ms',
+      getInput(env, 'judge-timeout-ms', '1200000')
+    ),
     maxTokensScanner: parsePositiveInt(
       'max-tokens-scanner',
       getInput(env, 'max-tokens-scanner', '8000')

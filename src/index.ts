@@ -7,7 +7,12 @@ import { parseInputs, getInput } from './config.js';
 import { normalizeDiff, getConfigFromEnv, getPRContextFromEnv } from './github/diff.js';
 import type { GitHubConfig, NormalizedDiff, TruncationInfo } from './github/diff.js';
 import { postOrUpdateComment } from './github/comments.js';
-import { runScanners, runJudgeScan } from './review/scanner.js';
+import {
+  runScanners,
+  runJudgeScan,
+  startScannerHeartbeat,
+  JUDGE_SCAN_MIN_MAX_TOKENS,
+} from './review/scanner.js';
 import type { ScannerConfig, ScannerResult } from './review/scanner.js';
 import { runJudge, JUDGE_EMPTY_RETRY_EFFORT } from './review/judge.js';
 import type { JudgeConfig } from './review/judge.js';
@@ -66,7 +71,8 @@ function buildStepSummary(outcome: RunOutcome): string {
   if (outcome.scannerResults.length > 0) {
     lines.push('| Scanner model | Status |', '| --- | --- |');
     for (const result of outcome.scannerResults) {
-      lines.push(`| ${result.model} | ${result.status} |`);
+      const status = result.truncated === true ? `${result.status} (truncated)` : result.status;
+      lines.push(`| ${result.model} | ${status} |`);
     }
     lines.push('');
   }
@@ -129,6 +135,9 @@ async function run(): Promise<void> {
       judgeReasoningEffort: inputs.judgeReasoningEffort,
       scannerReasoningEffort: inputs.scannerReasoningEffort,
       judgeProviderSort: inputs.judgeProviderSort ?? '(none)',
+      timeoutMs: inputs.timeoutMs,
+      scannerTimeoutMs: inputs.scannerTimeoutMs,
+      judgeTimeoutMs: inputs.judgeTimeoutMs,
     });
 
     // Set up GitHub config (token passed explicitly, no process.env mutation)
@@ -199,16 +208,23 @@ async function run(): Promise<void> {
       prContext,
       rescueModels: inputs.rescueModels,
       reasoningEffort: inputs.scannerReasoningEffort,
+      // Bounds every scanner call (and so the scanner phase): one stuck
+      // model can no longer hold back the judge indefinitely.
+      totalTimeoutMs: inputs.scannerTimeoutMs,
     };
     // The judge scan is a scanner-style call made by the judge model, so it
     // uses the judge's effort, provider routing and empty-retry effort floor
-    // rather than the scanners'.
+    // rather than the scanners' — and a token budget with room for that
+    // effort's reasoning share (see JUDGE_SCAN_MIN_MAX_TOKENS).
     const judgeScanConfig: ScannerConfig = {
       ...scannerConfig,
+      maxTokens: Math.max(inputs.maxTokensScanner, JUDGE_SCAN_MIN_MAX_TOKENS),
       reasoningEffort: inputs.judgeReasoningEffort,
       providerSort: inputs.judgeProviderSort,
       emptyRetryEffort: JUDGE_EMPTY_RETRY_EFFORT,
     };
+
+    const stopHeartbeat = startScannerHeartbeat();
 
     // Judge-scan isolation: the aggregation judge must stay a pure verifier —
     // a model cannot be an honest referee of its own in-prompt findings — so
@@ -245,6 +261,8 @@ async function run(): Promise<void> {
         fallbackJudgeScanRan = true;
       }
     }
+
+    stopHeartbeat();
 
     if (judgeScanResult) {
       scannerResults = [...scannerResults, judgeScanResult];
@@ -381,6 +399,7 @@ async function run(): Promise<void> {
       prContext,
       reasoningEffort: inputs.judgeReasoningEffort,
       providerSort: inputs.judgeProviderSort,
+      totalTimeoutMs: inputs.judgeTimeoutMs,
     };
 
     const judgeResult = await runJudge(judgeConfig, scannerResults, diff.combinedDiff);

@@ -3,7 +3,9 @@ import type { Mock, MockInstance } from 'vitest';
 import type { ScannerConfig } from './scanner.js';
 import type { ScannerRole } from './prompts.js';
 
-vi.mock('../openrouter/client.js', () => ({
+vi.mock('../openrouter/client.js', async (importOriginal) => ({
+  // Keep the real error helpers (getTokensUsed); only the network call is mocked.
+  ...(await importOriginal<typeof import('../openrouter/client.js')>()),
   callOpenRouter: vi.fn(),
 }));
 
@@ -21,7 +23,13 @@ vi.mock('../utils/logger.js', () => ({
   },
 }));
 
-import { runScanners, runJudgeScan } from './scanner.js';
+import {
+  runScanners,
+  runJudgeScan,
+  startScannerHeartbeat,
+  SCANNER_HEARTBEAT_INTERVAL_MS,
+} from './scanner.js';
+import { logger } from '../utils/logger.js';
 import { classifyScannerPool } from './verdict.js';
 import { callOpenRouter } from '../openrouter/client.js';
 import { buildScannerSystemPrompt, buildScannerUserPrompt } from './prompts.js';
@@ -424,6 +432,7 @@ describe('runScanners', () => {
         roles: ['security', 'logic'],
         rescueModels: ['rescue-1'],
         reasoningEffort: 'medium',
+        totalTimeoutMs: 300000,
       };
 
       mockedCallOpenRouter.mockImplementation(async (_cfg, model) => {
@@ -436,11 +445,13 @@ describe('runScanners', () => {
       expect(mockedCallOpenRouter).toHaveBeenCalledTimes(3);
       for (const call of mockedCallOpenRouter.mock.calls) {
         // Scanners never route by provider and keep the client's default
-        // empty-retry effort ('low') — both options stay undefined.
+        // empty-retry effort ('low') — both options stay undefined. The
+        // scanner time budget reaches main-pass and rescue calls alike.
         expect(call[5]).toStrictEqual({
           reasoningEffort: 'medium',
           providerSort: undefined,
           emptyRetryEffort: undefined,
+          totalTimeoutMs: 300000,
         });
       }
     });
@@ -678,6 +689,7 @@ describe('runJudgeScan', () => {
         reasoningEffort: 'xhigh',
         providerSort: 'latency',
         emptyRetryEffort: 'medium',
+        totalTimeoutMs: 420000,
       },
       'diff content',
       'judge-model',
@@ -688,6 +700,7 @@ describe('runJudgeScan', () => {
       reasoningEffort: 'xhigh',
       providerSort: 'latency',
       emptyRetryEffort: 'medium',
+      totalTimeoutMs: 420000,
     });
   });
 
@@ -786,5 +799,93 @@ describe('scanner pool → verdict class (v0.5.3 fixtures)', () => {
     expect(pool.usable.map((r) => r.model)).toEqual(['vendor/scanner-1']);
     expect(pool.failed.map((r) => r.model)).toEqual([FAILED_MODEL]);
     expect(pool.failAction).toBe(false);
+  });
+});
+
+describe('v0.7 scanner accounting, truncation and progress', () => {
+  it('reports the tokens a failed call still billed (attached to the client error)', async () => {
+    const error = Object.assign(new Error('OpenRouter returned empty response'), {
+      tokensUsed: 56000,
+    });
+    mockedCallOpenRouter.mockRejectedValueOnce(error);
+
+    const { results } = await runScanners(
+      { ...mockConfig, models: ['minimax/flash'], roles: ['logic'] },
+      'diff content'
+    );
+
+    expect(results[0]).toMatchObject({ status: 'FAILED', tokensUsed: 56000 });
+  });
+
+  it('keeps a token-limited result OK but flags it truncated', async () => {
+    mockedCallOpenRouter.mockResolvedValueOnce({
+      content: 'Finding cut mid-sentence',
+      tokensUsed: 16000,
+      finishReason: 'length',
+    });
+
+    const { results } = await runScanners(
+      { ...mockConfig, models: ['qwen/model'], roles: ['performance'] },
+      'diff content'
+    );
+
+    expect(results[0]).toMatchObject({ status: 'OK', success: true, truncated: true });
+  });
+
+  it('does not flag a normally finished result as truncated', async () => {
+    mockedCallOpenRouter.mockResolvedValueOnce(ok('Finding'));
+
+    const { results } = await runScanners(
+      { ...mockConfig, models: ['model-a'], roles: ['logic'] },
+      'diff content'
+    );
+
+    expect(results[0]?.truncated).toBeUndefined();
+  });
+
+  describe('progress heartbeat', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('logs which scanner calls are still pending, and stops when told', async () => {
+      let release: (() => void) | undefined;
+      mockedCallOpenRouter.mockImplementation(async (_cfg, model) => {
+        if (model === 'slow/model') {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
+        return ok(`Finding from ${model}`);
+      });
+
+      const stop = startScannerHeartbeat();
+      const run = runScanners(
+        { ...mockConfig, models: ['fast/model', 'slow/model'], roles: ['logic', 'security'] },
+        'diff content'
+      );
+
+      await vi.advanceTimersByTimeAsync(SCANNER_HEARTBEAT_INTERVAL_MS);
+      const progressCalls = vi
+        .mocked(logger.info)
+        .mock.calls.filter(([message]) => message === 'Scanner progress');
+      expect(progressCalls).toHaveLength(1);
+      const pending = (progressCalls[0]![1] as { pending: string[] }).pending;
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatch(/^slow\/model \(security, \d+s\)$/);
+
+      release?.();
+      await run;
+      stop();
+
+      vi.mocked(logger.info).mockClear();
+      await vi.advanceTimersByTimeAsync(SCANNER_HEARTBEAT_INTERVAL_MS * 3);
+      expect(
+        vi.mocked(logger.info).mock.calls.filter(([m]) => m === 'Scanner progress')
+      ).toHaveLength(0);
+    });
   });
 });
