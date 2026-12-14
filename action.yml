@@ -66,7 +66,8 @@ inputs:
       scanners, the rescue pass and the judge scan — including every retry
       and backoff. Attempt timeouts shrink to the remaining budget; a scanner
       that runs out is reported FAILED, so one slow model cannot hold back
-      the review. Since all scanners start together, this also bounds the
+      the review. An empty-response retry that could not finish in the time
+      left (at the throughput the empty attempt showed) is skipped. Since all scanners start together, this also bounds the
       main scanner phase.
     required: false
     default: '600000'

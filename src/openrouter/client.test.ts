@@ -1188,13 +1188,31 @@ describe('callOpenRouter', () => {
       await assertion;
     });
 
-    it('stops retrying empty responses once the total budget cannot fit the next backoff', async () => {
-      // Each attempt takes 4s and comes back empty. Budget 10s:
-      // attempt 1 (0–4s) → 1s backoff → attempt 2 (5–9s) → a 2s backoff no
-      // longer fits the remaining 1s → fail, without a 3rd request.
-      mockFetch.mockImplementation(delayedResponse(emptyLengthBody(1000), 4000));
+    function emptyBodyWith(completionTokens: number, promptTokens = 45000): object {
+      return {
+        id: 'gen-empty',
+        choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: promptTokens + completionTokens,
+          completion_tokens_details: { reasoning_tokens: completionTokens },
+        },
+      };
+    }
 
-      const promise = callOpenRouter(defaultConfig, 'xiaomi/slow', defaultMessages, 8000, 0.3, {
+    it('stops retrying once the total budget cannot fit the next backoff', async () => {
+      // Each attempt takes 4s and fails with a 503. Budget 10s: attempt 1
+      // (0–4s) → 1s backoff → attempt 2 (5–9s) → a 2s backoff no longer fits
+      // the remaining 1s → fail, without a 3rd request.
+      mockFetch.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve(mockResponse({ error: 'upstream down' }, 503)), 4000)
+          )
+      );
+
+      const promise = callOpenRouter(defaultConfig, 'flaky/model', defaultMessages, 8000, 0.3, {
         totalTimeoutMs: 10000,
       });
       const assertion = expect(promise).rejects.toBeInstanceOf(OpenRouterTimeBudgetError);
@@ -1205,9 +1223,76 @@ describe('callOpenRouter', () => {
 
       const error = await promise.catch((e: unknown) => e);
       expect((error as Error).message).toContain('total timeout (10000ms) after 2 attempts');
+      expect((error as Error).message).toContain('last error: OpenRouter API error 503');
+    });
+
+    it('skips an empty-content retry that cannot finish within the remaining budget', async () => {
+      // The v0.7.0 production case: 8000 empty tokens took 221s (~36 tok/s),
+      // so the 16000-token retry needs ~442s while only ~379s remain.
+      mockFetch.mockImplementation(delayedResponse(emptyBodyWith(7999), 221000));
+
+      const promise = callOpenRouter(defaultConfig, 'xiaomi/slow', defaultMessages, 8000, 0.3, {
+        totalTimeoutMs: 600000,
+      });
+      const caught = promise.catch((e: unknown) => e);
+
+      await vi.advanceTimersByTimeAsync(221000);
+      const error = await caught;
+
+      expect(error).toBeInstanceOf(OpenRouterTimeBudgetError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect((error as Error).message).toContain('total timeout (600000ms) after 1 attempt: ');
+      expect((error as Error).message).toContain('a retry at 16000 max_tokens would need ~443s at the observed ~36.2 tokens/s');
+      expect((error as Error).message).toContain('only 379s remain');
       expect((error as Error).message).toContain('last error: OpenRouter returned empty response');
-      // Both empty attempts were billed.
-      expect(getTokensUsed(error)).toBe(2000);
+      // The empty attempt was billed.
+      expect(getTokensUsed(error)).toBe(45000 + 7999);
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Skipping empty-content retry: it cannot finish within the time budget',
+        expect.objectContaining({ model: 'xiaomi/slow', nextMaxTokens: 16000 })
+      );
+    });
+
+    it('still retries an empty response when the retry fits the remaining budget', async () => {
+      // judge-scan case from the same run: 16000 empty tokens in 107s, retry
+      // at 16000 needs ~108s with ~492s left → retried, and succeeds.
+      mockFetch
+        .mockImplementationOnce(delayedResponse(emptyBodyWith(16000), 107000))
+        .mockResolvedValueOnce(mockResponse(successBody));
+
+      const promise = callOpenRouter(defaultConfig, 'gemini/judge', defaultMessages, 16000, 0.3, {
+        totalTimeoutMs: 600000,
+        reasoningEffort: 'high',
+        emptyRetryEffort: 'medium',
+      });
+      await vi.advanceTimersByTimeAsync(107000);
+      await vi.advanceTimersByTimeAsync(1000);
+
+      await expect(promise).resolves.toMatchObject({
+        content: 'Looks good!',
+        afterEmptyRetry: true,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not judge retry feasibility without a time budget', async () => {
+      mockFetch
+        .mockImplementationOnce(delayedResponse(emptyBodyWith(7999), 221000))
+        .mockResolvedValueOnce(mockResponse(successBody));
+
+      const promise = callOpenRouter(defaultConfig, 'xiaomi/slow', defaultMessages, 8000);
+      await vi.advanceTimersByTimeAsync(221000);
+      await vi.advanceTimersByTimeAsync(1000);
+
+      await expect(promise).resolves.toMatchObject({ content: 'Looks good!' });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not mark a first-attempt result as afterEmptyRetry', async () => {
+      mockFetch.mockResolvedValueOnce(mockResponse(successBody));
+
+      const result = await callOpenRouter(defaultConfig, 'model', defaultMessages, 8000);
+      expect(result.afterEmptyRetry).toBeUndefined();
     });
 
     it('shrinks the attempt timeout to the remaining budget and fails without a retry', async () => {

@@ -4,6 +4,37 @@ All notable changes to this project are documented here. Versions follow the
 fixed release tags (`v0.X.Y`); the floating `latest` / `v0` tags point at the
 newest one.
 
+## v0.7.1
+
+Follow-up from the first v0.7.0 production run (11.5 min, down from 22+ and
+unfinished): the judge still waited ~6.5 minutes for one retry that could not
+have finished within its budget.
+
+### Changed
+- **Empty-content retries that cannot finish in time are skipped.** When a
+  call has a time budget (`scanner-timeout-ms`, `judge-timeout-ms`), the empty
+  attempt's throughput (completion tokens ÷ duration) estimates how long the
+  retry's full `max_tokens` would take. If that plus the backoff exceeds the
+  remaining budget, the call fails right away with
+  `OpenRouter call hit its total timeout (…ms) after N attempts: a retry at
+  16000 max_tokens would need ~443s at the observed ~36.2 tokens/s, but only
+  379s remain; last error: …` instead of running into the budget. In the
+  triggering run, xiaomi's 8000 empty tokens took 221s; its 16000-token retry
+  (~443s) could not fit the 378s left, and the judge waited for it. Calls
+  without a budget, and retries that fit, behave as before.
+
+### Added
+- **Results from a reduced-effort retry are marked.** A scanner result produced
+  by a retry after an empty response (reasoning effort lowered) carries
+  `afterEmptyRetry`: Sources shows `… ⚠️ after an empty-response retry at reduced
+  reasoning effort`, the step summary `(after empty-response retry)`. A
+  `NO_FINDINGS` given that way is weaker evidence than a first-attempt one —
+  in the triggering run two security/logic scanners answered `NO_FINDINGS`
+  seconds after an empty first attempt.
+- **The all-clear verdict names them.** APPROVE stays APPROVE, but when some of
+  its `NO_FINDINGS` came from such a retry the verdict lists those models
+  (tr/en).
+
 ## v0.7.0
 
 A slow or looping scanner can no longer hold the review back: every call is now

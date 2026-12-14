@@ -6290,6 +6290,12 @@ function isBotAuthor(user) {
  * Get status badge for scanner result
  */
 function getStatusBadge(result) {
+    const retryNote = result.afterEmptyRetry === true
+        ? ' ⚠️ after an empty-response retry at reduced reasoning effort'
+        : '';
+    return getBaseStatusBadge(result) + (result.status === 'FAILED' ? '' : retryNote);
+}
+function getBaseStatusBadge(result) {
     switch (result.status) {
         case 'OK':
             return result.truncated === true
@@ -7157,7 +7163,11 @@ function buildStepSummary(outcome) {
     if (outcome.scannerResults.length > 0) {
         lines.push('| Scanner model | Status |', '| --- | --- |');
         for (const result of outcome.scannerResults) {
-            const status = result.truncated === true ? `${result.status} (truncated)` : result.status;
+            const notes = [
+                result.truncated === true ? 'truncated' : undefined,
+                result.afterEmptyRetry === true ? 'after empty-response retry' : undefined,
+            ].filter((n) => n !== undefined);
+            const status = notes.length > 0 ? `${result.status} (${notes.join(', ')})` : result.status;
             lines.push(`| ${result.model} | ${status} |`);
         }
         lines.push('');
@@ -7549,6 +7559,18 @@ const MAX_RETRY_DELAY_MS = 30000;
  * already above the cap is kept as-is — retries never shrink max_tokens.
  */
 const EMPTY_RETRY_MAX_TOKENS_CAP = 16000;
+/**
+ * An empty-content retry is skipped when, at the throughput the empty attempt
+ * showed, generating the retry's full max_tokens (plus its backoff) could not
+ * finish within the remaining time budget. Such a retry can only end in the
+ * budget timeout — after keeping the judge waiting for the rest of it.
+ */
+function estimateRetryMs(attemptDurationMs, completionTokens, nextMaxTokens, backoffDelayMs) {
+    if (completionTokens === undefined || completionTokens <= 0 || attemptDurationMs <= 0) {
+        return undefined;
+    }
+    return Math.round((attemptDurationMs * nextMaxTokens) / completionTokens) + backoffDelayMs;
+}
 /** Node/undici error codes that indicate a (retryable) network failure */
 const NETWORK_ERROR_CODES = new Set([
     'ECONNREFUSED',
@@ -7621,9 +7643,12 @@ class OpenRouterTimeBudgetError extends Error {
     budgetMs;
     attempts;
     lastError;
-    constructor(budgetMs, attempts, lastError) {
+    constructor(budgetMs, attempts, lastError, 
+    /** Why the budget is considered spent, when not simply elapsed. */
+    detail) {
         super(`OpenRouter call hit its total timeout (${budgetMs}ms) after ` +
             `${attempts} attempt${attempts === 1 ? '' : 's'}` +
+            (detail ? `: ${detail}` : '') +
             (lastError ? `; last error: ${lastError.message}` : ''));
         this.name = 'OpenRouterTimeBudgetError';
         this.budgetMs = budgetMs;
@@ -7847,7 +7872,9 @@ function errorFromBody(data) {
  *   body is read; a timer cleared after fetch() would never fire.)
  * - `options.totalTimeoutMs` bounds the whole call: attempt timeouts shrink
  *   to the remaining budget and no attempt/backoff starts once it is spent
- *   (OpenRouterTimeBudgetError)
+ *   (OpenRouterTimeBudgetError). An empty-content retry is also skipped when,
+ *   at the throughput the empty attempt showed, its full max_tokens could not
+ *   be generated in the time left (v0.7.1)
  * - On 429, a Retry-After header (seconds form) is honored:
  *   max(retryAfter, backoff), capped at 30s
  * - Do not retry 400 (or any other non-429/non-5xx status), EXCEPT a 400
@@ -7868,6 +7895,8 @@ function errorFromBody(data) {
  *   network, HTTP and empty-content retries keep the overall attempt budget
  * - `tokensUsed` (on the result, or via getTokensUsed() on the thrown error)
  *   sums the usage of every attempt that returned a body
+ * - `afterEmptyRetry` marks content produced by a retry after an empty
+ *   response (reduced effort) — weaker evidence than a first-attempt answer
  */
 async function callOpenRouter(config, model, messages, maxTokens, temperature = 0.3, options = {}) {
     const url = `${config.baseUrl}/chat/completions`;
@@ -7961,7 +7990,7 @@ async function callOpenRouter(config, model, messages, maxTokens, temperature = 
                 throw bodyError;
             }
             const result = interpretResponse(data, model, currentMaxTokens);
-            return { ...result, tokensUsed };
+            return { ...result, tokensUsed, ...(emptyRetry ? { afterEmptyRetry: true } : {}) };
         }
         catch (error) {
             lastError = error instanceof Error ? error : new Error(String(error));
@@ -8021,7 +8050,29 @@ async function callOpenRouter(config, model, messages, maxTokens, temperature = 
                 if (isLastAttempt) {
                     throw fail(lastError);
                 }
-                currentMaxTokens = Math.max(currentMaxTokens, Math.min(currentMaxTokens * 2, EMPTY_RETRY_MAX_TOKENS_CAP));
+                const nextMaxTokens = Math.max(currentMaxTokens, Math.min(currentMaxTokens * 2, EMPTY_RETRY_MAX_TOKENS_CAP));
+                // A retry that cannot finish inside the budget is not attempted: at
+                // the throughput this attempt showed, its full token budget would
+                // outlast the time left (e.g. 221s for 8000 tokens → ~442s for 16000
+                // with 378s remaining).
+                if (deadline !== undefined) {
+                    const estimatedMs = estimateRetryMs(retryLog.attemptDurationMs, lastError.completionTokens, nextMaxTokens, backoffDelay);
+                    const remaining = Math.max(0, remainingMs());
+                    if (estimatedMs !== undefined && estimatedMs > remaining) {
+                        const tokensPerSecond = Math.round(((lastError.completionTokens ?? 0) / retryLog.attemptDurationMs) * 1000 * 10) / 10;
+                        _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn('Skipping empty-content retry: it cannot finish within the time budget', {
+                            ...retryLog,
+                            error: lastError.message,
+                            nextMaxTokens,
+                            estimatedRetryMs: estimatedMs,
+                            tokensPerSecond,
+                        });
+                        throw fail(new OpenRouterTimeBudgetError(totalTimeoutMs ?? 0, attemptsMade, lastError, `a retry at ${nextMaxTokens} max_tokens would need ~${Math.round(estimatedMs / 1000)}s ` +
+                            `at the observed ~${tokensPerSecond} tokens/s, but only ` +
+                            `${Math.round(remaining / 1000)}s remain`));
+                    }
+                }
+                currentMaxTokens = nextMaxTokens;
                 emptyRetry = true;
                 _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn('OpenRouter returned empty content, retrying with adjusted request', {
                     ...retryLog,
@@ -8733,7 +8784,7 @@ async function runSingleScanner(config, model, role, diff, options) {
             { role: 'system', content: (0,_prompts_js__WEBPACK_IMPORTED_MODULE_1__/* .buildScannerSystemPrompt */ .eM)(config.language, role) },
             { role: 'user', content: (0,_prompts_js__WEBPACK_IMPORTED_MODULE_1__/* .buildScannerUserPrompt */ .MQ)(diff, config.prContext ?? '') },
         ];
-        const { content, tokensUsed, finishReason } = await (0,_openrouter_client_js__WEBPACK_IMPORTED_MODULE_0__/* .callOpenRouter */ .Ow)(config.openrouter, model, messages, config.maxTokens, 0.3, {
+        const { content, tokensUsed, finishReason, afterEmptyRetry } = await (0,_openrouter_client_js__WEBPACK_IMPORTED_MODULE_0__/* .callOpenRouter */ .Ow)(config.openrouter, model, messages, config.maxTokens, 0.3, {
             reasoningEffort: config.reasoningEffort,
             providerSort: config.providerSort,
             emptyRetryEffort: config.emptyRetryEffort,
@@ -8771,6 +8822,7 @@ async function runSingleScanner(config, model, role, diff, options) {
         const status = trimmed === 'NO_FINDINGS' || trimmed.length === 0 ? 'SKIPPED' : 'OK';
         // Partial findings stay usable, but the cut must stay visible.
         const truncatedProps = status === 'OK' && finishReason === 'length' ? { truncated: true } : {};
+        const retryProps = afterEmptyRetry === true ? { afterEmptyRetry: true } : {};
         _utils_logger_js__WEBPACK_IMPORTED_MODULE_2__/* .logger */ .v.info(`Scanner finished: ${reportedModel}`, {
             role,
             status,
@@ -8778,6 +8830,7 @@ async function runSingleScanner(config, model, role, diff, options) {
             durationMs,
             outputLength: content.length,
             ...truncatedProps,
+            ...retryProps,
             ...originProps,
         });
         return {
@@ -8789,6 +8842,7 @@ async function runSingleScanner(config, model, role, diff, options) {
             success: true,
             status,
             ...truncatedProps,
+            ...retryProps,
             ...originProps,
         };
     }
@@ -9006,14 +9060,16 @@ function classifyScannerPool(results) {
     const usable = results.filter(hasUsableOutput);
     const failed = results.filter((r) => r.status === 'FAILED');
     const ran = results.filter((r) => r.status === 'OK' || r.status === 'SKIPPED').length;
+    const skippedAfterRetry = results.filter((r) => r.status === 'SKIPPED' && r.afterEmptyRetry === true);
+    const base = { ran, usable, failed, skippedAfterRetry };
     if (usable.length > 0) {
-        return { kind: 'findings', ran, usable, failed, failAction: false };
+        return { kind: 'findings', ...base, failAction: false };
     }
     // Nothing usable: an all-clear needs every scanner to have actually run.
     if (failed.length === 0 && ran > 0) {
-        return { kind: 'all-clear', ran, usable, failed, failAction: false };
+        return { kind: 'all-clear', ...base, failAction: false };
     }
-    return { kind: 'incomplete', ran, usable, failed, failAction: true };
+    return { kind: 'incomplete', ...base, failAction: true };
 }
 /** Deterministic verdict texts exist in Turkish and English; others fall back to English. */
 function resolveLanguage(language) {
@@ -9029,11 +9085,20 @@ function formatModelList(results) {
  */
 function buildAllClearVerdict(classification, language) {
     const n = classification.ran;
+    const retried = classification.skippedAfterRetry;
+    const retriedList = formatModelList(retried);
     if (resolveLanguage(language) === 'tr') {
+        const retriedNote = retried.length > 0
+            ? [
+                '',
+                `> ⚠️ Bunlardan ${retried.length} tanesinin \`NO_FINDINGS\` yanıtı, boş yanıt sonrası düşük reasoning effort ile yapılan tekrar denemesinden geldi (daha zayıf kanıt): ${retriedList}.`,
+            ]
+            : [];
         return [
             '## 1. Hüküm',
             '',
             `**APPROVE** — koşan ${n} tarayıcının tamamı bu diff için \`NO_FINDINGS\` bildirdi. Birleştirilecek bulgu olmadığından yargıç modeli çağrılmadı.`,
+            ...retriedNote,
             '',
             '## 2. Bulgular',
             '',
@@ -9043,10 +9108,17 @@ function buildAllClearVerdict(classification, language) {
         ].join('\n');
     }
     const scanners = n === 1 ? 'scanner' : 'scanners';
+    const retriedNote = retried.length > 0
+        ? [
+            '',
+            `> ⚠️ ${retried.length} of these \`NO_FINDINGS\` answers came from a retry at reduced reasoning effort after an empty response (weaker evidence): ${retriedList}.`,
+        ]
+        : [];
     return [
         '## 1. Verdict',
         '',
         `**APPROVE** — all ${n} ${scanners} that ran reported \`NO_FINDINGS\` on this diff. There are no findings to aggregate, so the judge model was not called.`,
+        ...retriedNote,
         '',
         '## 2. Findings',
         '',

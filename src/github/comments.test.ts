@@ -188,6 +188,24 @@ describe('buildCommentBody', () => {
     expect(body).toContain('`qwen/q` (general): ✅ OK ⚠️ truncated');
   });
 
+  it('flags results that came from an empty-response retry, but never FAILED ones', () => {
+    const scannerResults = [
+      makeScannerResult({ model: 'tencent/t', status: 'SKIPPED', afterEmptyRetry: true }),
+      makeScannerResult({ model: 'gemini/g', status: 'OK', afterEmptyRetry: true }),
+      makeScannerResult({ model: 'glm/g', status: 'OK' }),
+    ];
+    const body = buildCommentBody(
+      makeReviewCommentData({ scannerResults }),
+      DEFAULT_MARKER
+    );
+
+    expect(body).toContain(
+      '`tencent/t` (general): ⏭️ SKIPPED (NO_FINDINGS — scanner ran, nothing to report) ⚠️ after an empty-response retry at reduced reasoning effort'
+    );
+    expect(body).toContain('`gemini/g` (general): ✅ OK ⚠️ after an empty-response retry');
+    expect(body).not.toMatch(/`glm\/g` \(general\): ✅ OK ⚠️/);
+  });
+
   it('shows SKIPPED badge for skipped scanners', () => {
     const scannerResults = [makeScannerResult({ model: 'model-b', status: 'SKIPPED' })];
     const body = buildCommentBody(
