@@ -31,6 +31,12 @@ export interface ScannerPoolClassification {
   usable: ScannerResult[];
   /** Scanners with status FAILED. */
   failed: ScannerResult[];
+  /**
+   * SKIPPED scanners whose NO_FINDINGS came from a retry after an empty
+   * response (reduced reasoning effort) — weaker evidence, named in the
+   * all-clear verdict.
+   */
+  skippedAfterRetry: ScannerResult[];
   /** True when the action must exit non-zero for this classification. */
   failAction: boolean;
 }
@@ -54,17 +60,21 @@ export function classifyScannerPool(results: ScannerResult[]): ScannerPoolClassi
   const usable = results.filter(hasUsableOutput);
   const failed = results.filter((r) => r.status === 'FAILED');
   const ran = results.filter((r) => r.status === 'OK' || r.status === 'SKIPPED').length;
+  const skippedAfterRetry = results.filter(
+    (r) => r.status === 'SKIPPED' && r.afterEmptyRetry === true
+  );
+  const base = { ran, usable, failed, skippedAfterRetry };
 
   if (usable.length > 0) {
-    return { kind: 'findings', ran, usable, failed, failAction: false };
+    return { kind: 'findings', ...base, failAction: false };
   }
 
   // Nothing usable: an all-clear needs every scanner to have actually run.
   if (failed.length === 0 && ran > 0) {
-    return { kind: 'all-clear', ran, usable, failed, failAction: false };
+    return { kind: 'all-clear', ...base, failAction: false };
   }
 
-  return { kind: 'incomplete', ran, usable, failed, failAction: true };
+  return { kind: 'incomplete', ...base, failAction: true };
 }
 
 /** Deterministic verdict texts exist in Turkish and English; others fall back to English. */
@@ -86,12 +96,22 @@ export function buildAllClearVerdict(
   language: string
 ): string {
   const n = classification.ran;
+  const retried = classification.skippedAfterRetry;
+  const retriedList = formatModelList(retried);
 
   if (resolveLanguage(language) === 'tr') {
+    const retriedNote =
+      retried.length > 0
+        ? [
+            '',
+            `> ⚠️ Bunlardan ${retried.length} tanesinin \`NO_FINDINGS\` yanıtı, boş yanıt sonrası düşük reasoning effort ile yapılan tekrar denemesinden geldi (daha zayıf kanıt): ${retriedList}.`,
+          ]
+        : [];
     return [
       '## 1. Hüküm',
       '',
       `**APPROVE** — koşan ${n} tarayıcının tamamı bu diff için \`NO_FINDINGS\` bildirdi. Birleştirilecek bulgu olmadığından yargıç modeli çağrılmadı.`,
+      ...retriedNote,
       '',
       '## 2. Bulgular',
       '',
@@ -102,10 +122,18 @@ export function buildAllClearVerdict(
   }
 
   const scanners = n === 1 ? 'scanner' : 'scanners';
+  const retriedNote =
+    retried.length > 0
+      ? [
+          '',
+          `> ⚠️ ${retried.length} of these \`NO_FINDINGS\` answers came from a retry at reduced reasoning effort after an empty response (weaker evidence): ${retriedList}.`,
+        ]
+      : [];
   return [
     '## 1. Verdict',
     '',
     `**APPROVE** — all ${n} ${scanners} that ran reported \`NO_FINDINGS\` on this diff. There are no findings to aggregate, so the judge model was not called.`,
+    ...retriedNote,
     '',
     '## 2. Findings',
     '',

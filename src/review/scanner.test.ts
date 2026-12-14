@@ -832,6 +832,22 @@ describe('v0.7 scanner accounting, truncation and progress', () => {
     expect(results[0]).toMatchObject({ status: 'OK', success: true, truncated: true });
   });
 
+  it('carries the client afterEmptyRetry flag onto the scanner result', async () => {
+    mockedCallOpenRouter.mockResolvedValueOnce({
+      content: 'NO_FINDINGS',
+      tokensUsed: 111047,
+      finishReason: 'stop',
+      afterEmptyRetry: true,
+    });
+
+    const { results } = await runScanners(
+      { ...mockConfig, models: ['tencent/hy'], roles: ['security'] },
+      'diff content'
+    );
+
+    expect(results[0]).toMatchObject({ status: 'SKIPPED', afterEmptyRetry: true });
+  });
+
   it('does not flag a normally finished result as truncated', async () => {
     mockedCallOpenRouter.mockResolvedValueOnce(ok('Finding'));
 
@@ -841,6 +857,7 @@ describe('v0.7 scanner accounting, truncation and progress', () => {
     );
 
     expect(results[0]?.truncated).toBeUndefined();
+    expect(results[0]?.afterEmptyRetry).toBeUndefined();
   });
 
   describe('progress heartbeat', () => {

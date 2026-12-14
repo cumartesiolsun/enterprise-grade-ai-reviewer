@@ -82,6 +82,14 @@ function isBotAuthor(user: CommentAuthor | null | undefined): boolean {
  * Get status badge for scanner result
  */
 function getStatusBadge(result: ScannerResult): string {
+  const retryNote =
+    result.afterEmptyRetry === true
+      ? ' ⚠️ after an empty-response retry at reduced reasoning effort'
+      : '';
+  return getBaseStatusBadge(result) + (result.status === 'FAILED' ? '' : retryNote);
+}
+
+function getBaseStatusBadge(result: ScannerResult): string {
   switch (result.status) {
     case 'OK':
       return result.truncated === true

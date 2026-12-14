@@ -71,7 +71,11 @@ function buildStepSummary(outcome: RunOutcome): string {
   if (outcome.scannerResults.length > 0) {
     lines.push('| Scanner model | Status |', '| --- | --- |');
     for (const result of outcome.scannerResults) {
-      const status = result.truncated === true ? `${result.status} (truncated)` : result.status;
+      const notes = [
+        result.truncated === true ? 'truncated' : undefined,
+        result.afterEmptyRetry === true ? 'after empty-response retry' : undefined,
+      ].filter((n): n is string => n !== undefined);
+      const status = notes.length > 0 ? `${result.status} (${notes.join(', ')})` : result.status;
       lines.push(`| ${result.model} | ${status} |`);
     }
     lines.push('');

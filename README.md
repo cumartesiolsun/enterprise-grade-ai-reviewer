@@ -347,7 +347,7 @@ Three layers guarantee that a review actually happened — and tell you when it 
 
 **Recall / precision split.** Cheap parallel scanners maximize *recall* (each hunting its own role), the judge model runs its own independent deep scan (`judge-scan`, on by default — rendered in Sources as `judge-scan:<model>`), and the aggregation judge maximizes *precision*: it verifies every finding against the diff and **never adds findings of its own**. The judge's own scan is deliberately a separate API call whose output enters the scanner pool — a model cannot be an honest referee of findings planted in its own aggregation prompt.
 
-**Empty responses and truncation are failures, not "no findings".** Some models (especially reasoning models) burn the whole token budget on hidden reasoning and return an empty completion. An empty response with `finish_reason: length` (or with reasoning present — as text or as `reasoning_tokens` in the usage) is automatically retried with a doubled token budget (capped at 16000, never below the configured budget) and a reduced reasoning effort (see [Reasoning Effort & Provider Routing](#reasoning-effort--provider-routing)); if it still fails, the scanner is reported FAILED with a diagnostic message — never silently SKIPPED. Only an exact `NO_FINDINGS`, or an intentionally empty completion (`finish_reason: stop` with no reasoning), counts as SKIPPED. A scanner whose output stopped at its token limit stays OK (its findings are used) but is flagged `✅ OK ⚠️ truncated` in Sources. Since v0.5.3 a run with zero findings and at least one such failure gets the verdict **INCOMPLETE** and fails the action instead of reading as clean.
+**Empty responses and truncation are failures, not "no findings".** Some models (especially reasoning models) burn the whole token budget on hidden reasoning and return an empty completion. An empty response with `finish_reason: length` (or with reasoning present — as text or as `reasoning_tokens` in the usage) is automatically retried with a doubled token budget (capped at 16000, never below the configured budget) and a reduced reasoning effort (see [Reasoning Effort & Provider Routing](#reasoning-effort--provider-routing)); if it still fails, the scanner is reported FAILED with a diagnostic message — never silently SKIPPED. Only an exact `NO_FINDINGS`, or an intentionally empty completion (`finish_reason: stop` with no reasoning), counts as SKIPPED. A scanner whose output stopped at its token limit stays OK (its findings are used) but is flagged `✅ OK ⚠️ truncated` in Sources. Since v0.7.1 a result produced by an empty-response retry (at reduced effort) is flagged `⚠️ after an empty-response retry at reduced reasoning effort` — a `NO_FINDINGS` reached that way is weaker evidence, and an all-clear APPROVE names those scanners. Since v0.5.3 a run with zero findings and at least one such failure gets the verdict **INCOMPLETE** and fails the action instead of reading as clean.
 
 **Automatic role rescue.** If every scanner of a role fails, that role gets one rescue call — using the first unused model from the optional `rescue-models` input, or (with zero configuration) the fastest model that succeeded this run. You can change your model list freely; nothing depends on manual ordering. The Sources section shows rescues as `` `model` (logic, rescue): ✅ OK `` and a per-role summary line:
 
@@ -406,6 +406,7 @@ Scanners run in parallel, but the judge can only start once the last one finishe
 | `judge-timeout-ms` | `1200000` | The aggregation judge call — all attempts and backoff |
 
 - Each attempt's timeout shrinks to what is left of its budget, and no retry starts if the budget cannot fit its backoff.
+- An empty-response retry is skipped when it cannot finish in time (v0.7.1): the empty attempt's throughput (tokens ÷ seconds) estimates how long the retry's full `max_tokens` would take, and if that exceeds the remaining budget the scanner fails immediately instead of keeping the judge waiting.
 - A scanner that runs out is **FAILED** (`OpenRouter call hit its total timeout …`) and the existing fail-closed rules apply: with findings, the judge runs and the verdict carries `⚠️ DEGRADED`; without findings the verdict is **INCOMPLETE** and the action fails. A cut-off scanner can never turn into an APPROVE.
 - Worst case at the defaults: scanner phase ≤ 10 min (plus up to 10 more only when a rescue or fallback judge scan is needed), then the judge ≤ 20 min.
 - For faster feedback lower `scanner-timeout-ms` (e.g. `300000`); slow scanners are then cut earlier at the price of their findings.
@@ -446,6 +447,10 @@ src/
 ```
 
 ## Roadmap
+
+### Shipped in v0.7.1
+- ✅ Empty-response retries that cannot finish within the remaining time budget (at the observed throughput) are skipped instead of holding the judge back
+- ✅ Results from a reduced-effort retry are flagged in Sources and named in an all-clear APPROVE
 
 ### Shipped in v0.7.0
 - ✅ `timeout-ms` covers the full response body (it used to stop at the headers, which OpenRouter sends at once)

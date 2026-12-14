@@ -132,6 +132,12 @@ export interface OpenRouterResult {
    * "nothing to report" from an error. Undefined on non-empty results.
    */
   emptyReason?: string | undefined;
+  /**
+   * True when the content came from a retry that followed at least one empty
+   * response — i.e. from a request with a lowered reasoning effort. Absent on
+   * first-attempt results.
+   */
+  afterEmptyRetry?: boolean | undefined;
 }
 
 /** Maximum characters of an upstream error body embedded in Error messages */
@@ -152,6 +158,24 @@ const MAX_RETRY_DELAY_MS = 30000;
  * already above the cap is kept as-is — retries never shrink max_tokens.
  */
 const EMPTY_RETRY_MAX_TOKENS_CAP = 16000;
+
+/**
+ * An empty-content retry is skipped when, at the throughput the empty attempt
+ * showed, generating the retry's full max_tokens (plus its backoff) could not
+ * finish within the remaining time budget. Such a retry can only end in the
+ * budget timeout — after keeping the judge waiting for the rest of it.
+ */
+function estimateRetryMs(
+  attemptDurationMs: number,
+  completionTokens: number | undefined,
+  nextMaxTokens: number,
+  backoffDelayMs: number
+): number | undefined {
+  if (completionTokens === undefined || completionTokens <= 0 || attemptDurationMs <= 0) {
+    return undefined;
+  }
+  return Math.round((attemptDurationMs * nextMaxTokens) / completionTokens) + backoffDelayMs;
+}
 
 /** Node/undici error codes that indicate a (retryable) network failure */
 const NETWORK_ERROR_CODES = new Set([
@@ -240,10 +264,17 @@ export class OpenRouterTimeBudgetError extends Error {
   readonly attempts: number;
   readonly lastError: Error | undefined;
 
-  constructor(budgetMs: number, attempts: number, lastError: Error | undefined) {
+  constructor(
+    budgetMs: number,
+    attempts: number,
+    lastError: Error | undefined,
+    /** Why the budget is considered spent, when not simply elapsed. */
+    detail?: string
+  ) {
     super(
       `OpenRouter call hit its total timeout (${budgetMs}ms) after ` +
         `${attempts} attempt${attempts === 1 ? '' : 's'}` +
+        (detail ? `: ${detail}` : '') +
         (lastError ? `; last error: ${lastError.message}` : '')
     );
     this.name = 'OpenRouterTimeBudgetError';
@@ -500,7 +531,9 @@ function errorFromBody(data: OpenRouterResponse): OpenRouterHttpError | undefine
  *   body is read; a timer cleared after fetch() would never fire.)
  * - `options.totalTimeoutMs` bounds the whole call: attempt timeouts shrink
  *   to the remaining budget and no attempt/backoff starts once it is spent
- *   (OpenRouterTimeBudgetError)
+ *   (OpenRouterTimeBudgetError). An empty-content retry is also skipped when,
+ *   at the throughput the empty attempt showed, its full max_tokens could not
+ *   be generated in the time left (v0.7.1)
  * - On 429, a Retry-After header (seconds form) is honored:
  *   max(retryAfter, backoff), capped at 30s
  * - Do not retry 400 (or any other non-429/non-5xx status), EXCEPT a 400
@@ -521,6 +554,8 @@ function errorFromBody(data: OpenRouterResponse): OpenRouterHttpError | undefine
  *   network, HTTP and empty-content retries keep the overall attempt budget
  * - `tokensUsed` (on the result, or via getTokensUsed() on the thrown error)
  *   sums the usage of every attempt that returned a body
+ * - `afterEmptyRetry` marks content produced by a retry after an empty
+ *   response (reduced effort) — weaker evidence than a first-attempt answer
  */
 export async function callOpenRouter(
   config: OpenRouterConfig,
@@ -647,7 +682,7 @@ export async function callOpenRouter(
       }
 
       const result = interpretResponse(data, model, currentMaxTokens);
-      return { ...result, tokensUsed };
+      return { ...result, tokensUsed, ...(emptyRetry ? { afterEmptyRetry: true } : {}) };
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
       const isLastAttempt = attempt >= maxAttempts - 1;
@@ -719,10 +754,49 @@ export async function callOpenRouter(
           throw fail(lastError);
         }
 
-        currentMaxTokens = Math.max(
+        const nextMaxTokens = Math.max(
           currentMaxTokens,
           Math.min(currentMaxTokens * 2, EMPTY_RETRY_MAX_TOKENS_CAP)
         );
+
+        // A retry that cannot finish inside the budget is not attempted: at
+        // the throughput this attempt showed, its full token budget would
+        // outlast the time left (e.g. 221s for 8000 tokens → ~442s for 16000
+        // with 378s remaining).
+        if (deadline !== undefined) {
+          const estimatedMs = estimateRetryMs(
+            retryLog.attemptDurationMs,
+            lastError.completionTokens,
+            nextMaxTokens,
+            backoffDelay
+          );
+          const remaining = Math.max(0, remainingMs());
+          if (estimatedMs !== undefined && estimatedMs > remaining) {
+            const tokensPerSecond =
+              Math.round(
+                ((lastError.completionTokens ?? 0) / retryLog.attemptDurationMs) * 1000 * 10
+              ) / 10;
+            logger.warn('Skipping empty-content retry: it cannot finish within the time budget', {
+              ...retryLog,
+              error: lastError.message,
+              nextMaxTokens,
+              estimatedRetryMs: estimatedMs,
+              tokensPerSecond,
+            });
+            throw fail(
+              new OpenRouterTimeBudgetError(
+                totalTimeoutMs ?? 0,
+                attemptsMade,
+                lastError,
+                `a retry at ${nextMaxTokens} max_tokens would need ~${Math.round(estimatedMs / 1000)}s ` +
+                  `at the observed ~${tokensPerSecond} tokens/s, but only ` +
+                  `${Math.round(remaining / 1000)}s remain`
+              )
+            );
+          }
+        }
+
+        currentMaxTokens = nextMaxTokens;
         emptyRetry = true;
 
         logger.warn('OpenRouter returned empty content, retrying with adjusted request', {

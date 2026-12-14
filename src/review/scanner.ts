@@ -49,6 +49,12 @@ export interface ScannerResult {
    * its findings are usable but possibly incomplete.
    */
   truncated?: boolean | undefined;
+  /**
+   * True when the result came from a retry after an empty response, i.e. at a
+   * lowered reasoning effort. A NO_FINDINGS reached this way is weaker
+   * evidence than one given on the first attempt.
+   */
+  afterEmptyRetry?: boolean | undefined;
 }
 
 export interface ScannerConfig {
@@ -150,7 +156,7 @@ async function runSingleScanner(
       { role: 'user', content: buildScannerUserPrompt(diff, config.prContext ?? '') },
     ];
 
-    const { content, tokensUsed, finishReason } = await callOpenRouter(
+    const { content, tokensUsed, finishReason, afterEmptyRetry } = await callOpenRouter(
       config.openrouter,
       model,
       messages,
@@ -202,6 +208,7 @@ async function runSingleScanner(
       trimmed === 'NO_FINDINGS' || trimmed.length === 0 ? 'SKIPPED' : 'OK';
     // Partial findings stay usable, but the cut must stay visible.
     const truncatedProps = status === 'OK' && finishReason === 'length' ? { truncated: true } : {};
+    const retryProps = afterEmptyRetry === true ? { afterEmptyRetry: true } : {};
 
     logger.info(`Scanner finished: ${reportedModel}`, {
       role,
@@ -210,6 +217,7 @@ async function runSingleScanner(
       durationMs,
       outputLength: content.length,
       ...truncatedProps,
+      ...retryProps,
       ...originProps,
     });
 
@@ -222,6 +230,7 @@ async function runSingleScanner(
       success: true,
       status,
       ...truncatedProps,
+      ...retryProps,
       ...originProps,
     };
   } catch (error) {

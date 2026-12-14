@@ -175,6 +175,34 @@ describe('buildAllClearVerdict', () => {
     const single = classifyScannerPool([skipped('only', 'general')]);
     expect(buildAllClearVerdict(single, 'en')).toContain('all 1 scanner that ran');
   });
+
+  it('adds no retry note when every NO_FINDINGS came on the first attempt', () => {
+    expect(pool.skippedAfterRetry).toEqual([]);
+    expect(buildAllClearVerdict(pool, 'en')).not.toContain('reduced reasoning effort');
+    expect(buildAllClearVerdict(pool, 'tr')).not.toContain('düşük reasoning effort');
+  });
+
+  it('stays APPROVE but names the NO_FINDINGS that came from a reduced-effort retry', () => {
+    const retried = classifyScannerPool([
+      skipped('clean/first', 'security'),
+      { ...skipped('tencent/hy', 'security'), afterEmptyRetry: true },
+      { ...skipped('inkling/s', 'logic'), afterEmptyRetry: true },
+    ]);
+
+    expect(retried.kind).toBe('all-clear');
+    expect(retried.skippedAfterRetry.map((r) => r.model)).toEqual(['tencent/hy', 'inkling/s']);
+
+    const en = buildAllClearVerdict(retried, 'en');
+    expect(en).toContain('**APPROVE**');
+    expect(en).toContain(
+      '> ⚠️ 2 of these `NO_FINDINGS` answers came from a retry at reduced reasoning effort after an empty response (weaker evidence): `tencent/hy`, `inkling/s`.'
+    );
+
+    const tr = buildAllClearVerdict(retried, 'tr');
+    expect(tr).toContain('**APPROVE**');
+    expect(tr).toContain('2 tanesinin `NO_FINDINGS` yanıtı');
+    expect(tr).toContain('`tencent/hy`, `inkling/s`');
+  });
 });
 
 describe('buildIncompleteVerdict', () => {
