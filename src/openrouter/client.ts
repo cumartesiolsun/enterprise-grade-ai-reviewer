@@ -48,6 +48,15 @@ export interface CallOptions {
    * other retry causes. Defaults to DEFAULT_MAX_TIMEOUT_RETRIES.
    */
   maxTimeoutRetries?: number | undefined;
+  /**
+   * Wall-clock budget for the whole call: every attempt (request AND response
+   * body), every backoff sleep. Each attempt's timeout is
+   * min(config.timeoutMs, remaining budget), and no attempt or backoff starts
+   * once the budget is spent — the call then fails with
+   * OpenRouterTimeBudgetError. Undefined means no budget (per-attempt
+   * timeouts and the attempt limit still apply).
+   */
+  totalTimeoutMs?: number | undefined;
 }
 
 export interface OpenRouterRequest {
@@ -58,11 +67,14 @@ export interface OpenRouterRequest {
   /**
    * OpenRouter unified reasoning parameter (subset used by this client).
    * Carries the configured effort from the first attempt; retries that
-   * follow an empty-content response add `exclude: true` and lower the
-   * effort to 'low'. Dropped for good after a 400 on a body carrying it.
+   * follow an empty-content response lower the effort (see
+   * CallOptions.emptyRetryEffort). Dropped for good after a 400 on a body
+   * carrying it. `exclude` is deliberately never sent: it does not reduce
+   * reasoning (the tokens are still generated and billed), it only hides the
+   * reasoning text — which is the evidence that tells a reasoning-exhausted
+   * empty response apart from a legitimate empty completion.
    */
   reasoning?: {
-    exclude?: boolean;
     effort?: ReasoningEffort;
   };
   /**
@@ -91,11 +103,27 @@ export interface OpenRouterResponse {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
+    completion_tokens_details?: {
+      reasoning_tokens?: number;
+    };
+  };
+  /**
+   * Set on a 200 whose body is only an error: OpenRouter sends the status
+   * before the provider finishes, so a provider failure after the headers
+   * arrives as 200 + `error` with no `choices`.
+   */
+  error?: {
+    code?: number | string;
+    message?: string;
   };
 }
 
 export interface OpenRouterResult {
   content: string;
+  /**
+   * Tokens billed across EVERY attempt of the call (empty responses and other
+   * failed attempts included), not only the attempt that succeeded.
+   */
   tokensUsed: number;
   finishReason: string | undefined;
   /**
@@ -159,38 +187,97 @@ export class OpenRouterHttpError extends Error {
  * budget on hidden reasoning and return an empty/absent content field.
  *
  * Always retryable — the retry loop reacts by doubling max_tokens and
- * asking the provider to suppress reasoning output.
+ * lowering the reasoning effort.
  *
  * The message surfaces verbatim in the PR comment's Sources line, so it
  * embeds finish_reason, completion_tokens, and reasoning presence/length
- * to make failures diagnosable at a glance.
+ * (plus usage-reported reasoning_tokens when known) to make failures
+ * diagnosable at a glance.
  */
 export class OpenRouterEmptyError extends Error {
   readonly retryable = true;
   readonly finishReason: string | undefined;
   readonly completionTokens: number | undefined;
   readonly reasoningLength: number | undefined;
+  readonly reasoningTokens: number | undefined;
 
   constructor(details: {
     finishReason: string | undefined;
     completionTokens: number | undefined;
     reasoningLength: number | undefined;
+    reasoningTokens?: number | undefined;
   }) {
     const reasoningInfo =
       details.reasoningLength !== undefined
         ? `present (${details.reasoningLength} chars)`
         : 'absent';
+    const reasoningTokensInfo =
+      details.reasoningTokens !== undefined
+        ? `, reasoning_tokens=${details.reasoningTokens}`
+        : '';
     super(
       `OpenRouter returned empty response ` +
         `(finish_reason=${details.finishReason ?? 'unknown'}, ` +
         `completion_tokens=${details.completionTokens ?? 'unknown'}, ` +
-        `reasoning=${reasoningInfo})`
+        `reasoning=${reasoningInfo}${reasoningTokensInfo})`
     );
     this.name = 'OpenRouterEmptyError';
     this.finishReason = details.finishReason;
     this.completionTokens = details.completionTokens;
     this.reasoningLength = details.reasoningLength;
+    this.reasoningTokens = details.reasoningTokens;
   }
+}
+
+/**
+ * Error thrown when a call's total time budget (CallOptions.totalTimeoutMs)
+ * runs out — either an attempt was cut short by the budget, or not enough
+ * budget was left for the next backoff + attempt. The message embeds the last
+ * attempt's error so the Sources line stays diagnosable.
+ */
+export class OpenRouterTimeBudgetError extends Error {
+  readonly budgetMs: number;
+  readonly attempts: number;
+  readonly lastError: Error | undefined;
+
+  constructor(budgetMs: number, attempts: number, lastError: Error | undefined) {
+    super(
+      `OpenRouter call hit its total timeout (${budgetMs}ms) after ` +
+        `${attempts} attempt${attempts === 1 ? '' : 's'}` +
+        (lastError ? `; last error: ${lastError.message}` : '')
+    );
+    this.name = 'OpenRouterTimeBudgetError';
+    this.budgetMs = budgetMs;
+    this.attempts = attempts;
+    this.lastError = lastError;
+  }
+}
+
+/**
+ * Tokens billed across every attempt of a call that ultimately failed.
+ * callOpenRouter attaches the count to the error it throws; returns 0 for
+ * any other value.
+ */
+export function getTokensUsed(error: unknown): number {
+  if (error !== null && typeof error === 'object' && 'tokensUsed' in error) {
+    const value: unknown = (error as { tokensUsed?: unknown }).tokensUsed;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return 0;
+}
+
+function attachTokensUsed<E extends Error>(error: E, tokensUsed: number): E {
+  try {
+    Object.defineProperty(error, 'tokensUsed', {
+      value: tokensUsed,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+  } catch {
+    // A frozen/non-extensible error just loses the count — never mask it.
+  }
+  return error;
 }
 
 /**
@@ -320,7 +407,16 @@ function interpretResponse(
   const content = extractTextContent(message?.content);
   const reasoning =
     typeof message?.reasoning === 'string' ? message.reasoning : undefined;
-  const hasReasoning = reasoning !== undefined && reasoning.length > 0;
+  const rawReasoningTokens = data.usage?.completion_tokens_details?.reasoning_tokens;
+  const reasoningTokens =
+    typeof rawReasoningTokens === 'number' && Number.isFinite(rawReasoningTokens)
+      ? rawReasoningTokens
+      : undefined;
+  const hasReasoningText = reasoning !== undefined && reasoning.length > 0;
+  // Usage-reported reasoning tokens count as hidden reasoning even when the
+  // text is absent (a provider may omit it): an empty completion after real
+  // reasoning is never a legitimate "nothing to report".
+  const hasReasoning = hasReasoningText || (reasoningTokens ?? 0) > 0;
   const finishReason: string | undefined = choice?.finish_reason;
   const tokensUsed = data.usage?.total_tokens ?? 0;
 
@@ -348,7 +444,8 @@ function interpretResponse(
     throw new OpenRouterEmptyError({
       finishReason,
       completionTokens: data.usage?.completion_tokens,
-      reasoningLength: hasReasoning ? reasoning.length : undefined,
+      reasoningLength: hasReasoningText ? reasoning.length : undefined,
+      reasoningTokens,
     });
   }
 
@@ -372,28 +469,58 @@ function interpretResponse(
 }
 
 /**
+ * Error for a 200 response whose body carries only an `error` object (a
+ * provider failure after OpenRouter already sent the headers). Classified
+ * exactly like a non-2xx response with the embedded code.
+ */
+function errorFromBody(data: OpenRouterResponse): OpenRouterHttpError | undefined {
+  if (data.error === undefined || data.error === null) return undefined;
+  if (Array.isArray(data.choices) && data.choices.length > 0) return undefined;
+
+  const numericCode = Number(data.error.code);
+  const status =
+    Number.isInteger(numericCode) && numericCode >= 400 && numericCode < 600
+      ? numericCode
+      : 502;
+  const detail = truncateErrorBody(
+    typeof data.error.message === 'string' ? data.error.message : 'error in response body'
+  );
+  return new OpenRouterHttpError(status, `OpenRouter API error ${status}: ${detail}`);
+}
+
+/**
  * Call OpenRouter API with retry policy
  * - Retry only for 429, 5xx, network/timeout errors, and empty-content
  *   responses (OpenRouterEmptyError)
  * - 4 total attempts (1 initial + 3 retries), exponential backoff between
  *   them: 1s, 2s, 4s
+ * - Each attempt's timeout covers the whole exchange — request, headers AND
+ *   response body. (OpenRouter sends keep-alive whitespace on non-streaming
+ *   calls, so headers arrive at once and the generation happens while the
+ *   body is read; a timer cleared after fetch() would never fire.)
+ * - `options.totalTimeoutMs` bounds the whole call: attempt timeouts shrink
+ *   to the remaining budget and no attempt/backoff starts once it is spent
+ *   (OpenRouterTimeBudgetError)
  * - On 429, a Retry-After header (seconds form) is honored:
  *   max(retryAfter, backoff), capped at 30s
  * - Do not retry 400 (or any other non-429/non-5xx status), EXCEPT a 400
  *   for a request body that carried the `reasoning` parameter — that is
  *   treated as "provider rejects the reasoning field": it is dropped for
  *   all subsequent attempts (keeping the raised max_tokens) and retried
+ * - A 200 whose body is only an `error` object is classified like a non-2xx
+ *   response with the embedded code
  * - `options.reasoningEffort` is sent as `reasoning: { effort }` from the
  *   first attempt; without it, first attempts carry no reasoning field
  * - After an empty-content response, the retry doubles max_tokens
  *   (compounding, capped at 16000 — a larger configured budget is kept,
- *   never lowered) and sends `reasoning: { exclude: true, effort }` with
- *   effort = min(configured effort, options.emptyRetryEffort ?? 'low'),
- *   so reasoning models stop burning the whole budget on hidden reasoning
+ *   never lowered) and sends `reasoning: { effort }` with
+ *   effort = min(configured effort, options.emptyRetryEffort ?? 'low')
  * - `options.providerSort` is sent as `provider: { sort, allow_fallbacks: true }`
  *   on every attempt
  * - Timeouts are retried at most `options.maxTimeoutRetries` times (default 1);
  *   network, HTTP and empty-content retries keep the overall attempt budget
+ * - `tokensUsed` (on the result, or via getTokensUsed() on the thrown error)
+ *   sums the usage of every attempt that returned a body
  */
 export async function callOpenRouter(
   config: OpenRouterConfig,
@@ -406,21 +533,48 @@ export async function callOpenRouter(
   const url = `${config.baseUrl}/chat/completions`;
   const maxAttempts = 4; // 1 initial + 3 retries
   const backoffDelays = [1000, 2000, 4000]; // 1s, 2s, 4s
-  const { reasoningEffort, providerSort } = options;
+  const { reasoningEffort, providerSort, totalTimeoutMs } = options;
   const emptyRetryEffort = resolveEmptyRetryEffort(
     reasoningEffort,
     options.emptyRetryEffort ?? 'low'
   );
 
+  const callStart = Date.now();
+  const deadline = totalTimeoutMs !== undefined ? callStart + totalTimeoutMs : undefined;
+  const remainingMs = (): number =>
+    deadline === undefined ? Number.POSITIVE_INFINITY : deadline - Date.now();
+
   let currentMaxTokens = maxTokens;
-  let useReasoningExclude = false; // set after an empty-content response
+  let emptyRetry = false; // set after an empty-content response
   let reasoningRejected = false; // set after a 400 on a reasoning-carrying body
   const maxTimeoutRetries = options.maxTimeoutRetries ?? DEFAULT_MAX_TIMEOUT_RETRIES;
   let timeoutRetries = 0;
+  let tokensUsed = 0; // summed over every attempt that returned a body
+  let attemptsMade = 0;
 
   let lastError: Error | null = null;
 
+  /** The final error of the call, carrying the tokens billed so far. */
+  const fail = (error: Error): Error => attachTokensUsed(error, tokensUsed);
+  const budgetExhausted = (): Error =>
+    fail(
+      new OpenRouterTimeBudgetError(totalTimeoutMs ?? 0, attemptsMade, lastError ?? undefined)
+    );
+  /** Sleep before a retry — or fail now if the budget cannot fit it. */
+  const waitBeforeRetry = async (delayMs: number): Promise<void> => {
+    if (remainingMs() <= delayMs) {
+      throw budgetExhausted();
+    }
+    await sleep(delayMs);
+  };
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const remainingBeforeAttempt = remainingMs();
+    if (remainingBeforeAttempt <= 0) {
+      throw budgetExhausted();
+    }
+    const attemptTimeoutMs = Math.min(config.timeoutMs, remainingBeforeAttempt);
+
     const requestBody: OpenRouterRequest = {
       model,
       messages,
@@ -428,10 +582,9 @@ export async function callOpenRouter(
       temperature,
     };
     if (!reasoningRejected) {
-      if (useReasoningExclude) {
-        requestBody.reasoning = { exclude: true, effort: emptyRetryEffort };
-      } else if (reasoningEffort !== undefined) {
-        requestBody.reasoning = { effort: reasoningEffort };
+      const effort = emptyRetry ? emptyRetryEffort : reasoningEffort;
+      if (effort !== undefined) {
+        requestBody.reasoning = { effort };
       }
     }
     const includeReasoning = requestBody.reasoning !== undefined;
@@ -439,22 +592,25 @@ export async function callOpenRouter(
       requestBody.provider = { sort: providerSort, allow_fallbacks: true };
     }
 
-    try {
-      const controller = new AbortController();
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const attemptStart = Date.now();
+    attemptsMade++;
 
+    try {
       logger.debug(`OpenRouter request attempt ${attempt + 1}/${maxAttempts}`, {
         model,
         maxTokens: currentMaxTokens,
         reasoningEffort: requestBody.reasoning?.effort,
-        excludeReasoning: requestBody.reasoning?.exclude === true,
         providerSort,
+        attemptTimeoutMs,
       });
 
-      let response: Response;
+      // One timer covers the request, the headers AND the body read: the
+      // abort signal must stay armed until the JSON is fully parsed.
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), attemptTimeoutMs);
+      let data: OpenRouterResponse;
       try {
-        timeoutId = setTimeout(() => controller.abort(), config.timeoutMs);
-        response = await fetch(url, {
+        const response = await fetch(url, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${config.apiKey}`,
@@ -463,31 +619,53 @@ export async function callOpenRouter(
           body: JSON.stringify(requestBody),
           signal: controller.signal,
         });
+
+        if (!response.ok) {
+          const errorText = truncateErrorBody(await response.text());
+          const retryAfterMs =
+            response.status === 429 ? parseRetryAfterMs(response) : undefined;
+
+          throw new OpenRouterHttpError(
+            response.status,
+            `OpenRouter API error ${response.status}: ${errorText}`,
+            retryAfterMs
+          );
+        }
+
+        data = (await response.json()) as OpenRouterResponse;
       } finally {
-        // Always clear the abort timer — even when fetch rejects —
-        // otherwise the pending timer keeps the process alive.
+        // Always clear the abort timer — even when fetch or the body read
+        // rejects — otherwise the pending timer keeps the process alive.
         clearTimeout(timeoutId);
       }
 
-      if (!response.ok) {
-        const errorText = truncateErrorBody(await response.text());
-        const retryAfterMs =
-          response.status === 429 ? parseRetryAfterMs(response) : undefined;
+      tokensUsed += data.usage?.total_tokens ?? 0;
 
-        throw new OpenRouterHttpError(
-          response.status,
-          `OpenRouter API error ${response.status}: ${errorText}`,
-          retryAfterMs
-        );
+      const bodyError = errorFromBody(data);
+      if (bodyError !== undefined) {
+        throw bodyError;
       }
 
-      const data = (await response.json()) as OpenRouterResponse;
-
-      return interpretResponse(data, model, currentMaxTokens);
+      const result = interpretResponse(data, model, currentMaxTokens);
+      return { ...result, tokensUsed };
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
       const isLastAttempt = attempt >= maxAttempts - 1;
       const backoffDelay = backoffDelays[attempt] ?? 4000;
+      const retryLog = {
+        model,
+        attempt: attempt + 1,
+        maxAttempts,
+        attemptDurationMs: Date.now() - attemptStart,
+        elapsedMs: Date.now() - callStart,
+        ...(deadline !== undefined ? { remainingBudgetMs: Math.max(0, remainingMs()) } : {}),
+      };
+
+      // A timeout caused by the shrunken, budget-limited attempt timer is the
+      // budget running out — not an ordinary (retryable) timeout.
+      if (isTimeoutError(lastError) && attemptTimeoutMs < config.timeoutMs) {
+        throw budgetExhausted();
+      }
 
       // Our own HTTP-status errors are classified by status only — they
       // must never be re-classified as network/timeout errors based on
@@ -503,18 +681,14 @@ export async function callOpenRouter(
           reasoningRejected = true;
           logger.warn(
             'OpenRouter rejected the reasoning parameter (400), retrying without it',
-            {
-              attempt: attempt + 1,
-              delay: backoffDelay,
-              maxTokens: currentMaxTokens,
-            }
+            { ...retryLog, delay: backoffDelay, maxTokens: currentMaxTokens }
           );
-          await sleep(backoffDelay);
+          await waitBeforeRetry(backoffDelay);
           continue;
         }
 
         if (!lastError.retryable || isLastAttempt) {
-          throw lastError;
+          throw fail(lastError);
         }
 
         let delayMs = backoffDelay;
@@ -526,63 +700,64 @@ export async function callOpenRouter(
         }
 
         logger.warn(`OpenRouter retryable error ${lastError.status}, retrying...`, {
-          attempt: attempt + 1,
+          ...retryLog,
           delay: delayMs,
         });
-        await sleep(delayMs);
+        await waitBeforeRetry(delayMs);
         continue;
       }
 
       // Empty-content responses are retryable: double the token budget
       // (the usual cause is a reasoning model burning all of max_tokens
-      // on hidden reasoning) and ask the provider to suppress reasoning
-      // on the next attempt. The doubling compounds across consecutive
-      // empty retries, capped at EMPTY_RETRY_MAX_TOKENS_CAP — but a budget
-      // that already exceeds the cap is kept rather than cut.
+      // on hidden reasoning) and lower the reasoning effort on the next
+      // attempt. The doubling compounds across consecutive empty retries,
+      // capped at EMPTY_RETRY_MAX_TOKENS_CAP — but a budget that already
+      // exceeds the cap is kept rather than cut. Repeating a request is not
+      // futile: sampling and provider routing differ between attempts.
       if (lastError instanceof OpenRouterEmptyError) {
         if (isLastAttempt) {
-          throw lastError;
+          throw fail(lastError);
         }
 
         currentMaxTokens = Math.max(
           currentMaxTokens,
           Math.min(currentMaxTokens * 2, EMPTY_RETRY_MAX_TOKENS_CAP)
         );
-        useReasoningExclude = true;
+        emptyRetry = true;
 
         logger.warn('OpenRouter returned empty content, retrying with adjusted request', {
+          ...retryLog,
           error: lastError.message,
-          attempt: attempt + 1,
           delay: backoffDelay,
           nextMaxTokens: currentMaxTokens,
-          excludeReasoning: !reasoningRejected,
+          nextReasoningEffort: reasoningRejected ? '(dropped)' : emptyRetryEffort,
         });
-        await sleep(backoffDelay);
+        await waitBeforeRetry(backoffDelay);
         continue;
       }
 
       // Timeouts have their own, tighter retry limit: each one already cost
       // a full timeoutMs.
       if (isTimeoutError(lastError) && timeoutRetries >= maxTimeoutRetries) {
-        throw lastError;
+        throw fail(lastError);
       }
 
       // Retry for timeout (AbortError) or network errors
       if ((isTimeoutError(lastError) || isNetworkError(lastError)) && !isLastAttempt) {
         if (isTimeoutError(lastError)) timeoutRetries++;
         logger.warn(`OpenRouter network/timeout error, retrying...`, {
+          ...retryLog,
           error: lastError.message,
-          attempt: attempt + 1,
           delay: backoffDelay,
         });
-        await sleep(backoffDelay);
+        await waitBeforeRetry(backoffDelay);
         continue;
       }
 
       // Not retryable or max attempts reached
-      throw lastError;
+      throw fail(lastError);
     }
   }
 
-  throw lastError ?? new Error('OpenRouter request failed after retries');
+  throw fail(lastError ?? new Error('OpenRouter request failed after retries'));
 }

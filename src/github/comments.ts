@@ -84,7 +84,9 @@ function isBotAuthor(user: CommentAuthor | null | undefined): boolean {
 function getStatusBadge(result: ScannerResult): string {
   switch (result.status) {
     case 'OK':
-      return '✅ OK';
+      return result.truncated === true
+        ? '✅ OK ⚠️ truncated (hit its token limit — findings may be incomplete)'
+        : '✅ OK';
     case 'SKIPPED':
       // The scanner ran and affirmatively reported nothing (v0.5 semantics);
       // an empty-by-truncation response is FAILED, never SKIPPED.

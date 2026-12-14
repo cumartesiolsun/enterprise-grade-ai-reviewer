@@ -9,7 +9,7 @@ import type {
   ProviderSort,
   ReasoningEffort,
 } from '../openrouter/client.js';
-import { callOpenRouter } from '../openrouter/client.js';
+import { callOpenRouter, getTokensUsed } from '../openrouter/client.js';
 import type { ScannerResult } from './scanner.js';
 import {
   buildJudgeSystemPrompt,
@@ -50,6 +50,11 @@ export interface JudgeConfig {
   reasoningEffort?: ReasoningEffort | undefined;
   /** OpenRouter provider sort for the judge call; undefined sends no provider block. */
   providerSort?: ProviderSort | undefined;
+  /**
+   * Wall-clock budget for the aggregation call, retries included
+   * (`judge-timeout-ms`). Undefined means no budget.
+   */
+  totalTimeoutMs?: number | undefined;
 }
 
 export interface JudgeResult {
@@ -279,6 +284,7 @@ export async function runJudge(
         reasoningEffort: config.reasoningEffort,
         providerSort: config.providerSort,
         emptyRetryEffort: JUDGE_EMPTY_RETRY_EFFORT,
+        totalTimeoutMs: config.totalTimeoutMs,
       }
     );
 
@@ -325,7 +331,8 @@ export async function runJudge(
 
     return {
       output: `Review aggregation failed: ${errorMessage}`,
-      tokensUsed: 0,
+      // A failed call still billed every attempt that returned a body.
+      tokensUsed: getTokensUsed(error),
       durationMs,
       success: false,
       error: errorMessage,

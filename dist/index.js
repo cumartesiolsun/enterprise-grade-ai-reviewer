@@ -1871,6 +1871,8 @@ function parseInputs(env) {
         maxFiles: parsePositiveInt('max-files', getInput(env, 'max-files', '10')),
         maxChars: parsePositiveInt('max-chars', getInput(env, 'max-chars', '80000')),
         timeoutMs: parsePositiveInt('timeout-ms', getInput(env, 'timeout-ms', '600000')),
+        scannerTimeoutMs: parsePositiveInt('scanner-timeout-ms', getInput(env, 'scanner-timeout-ms', '600000')),
+        judgeTimeoutMs: parsePositiveInt('judge-timeout-ms', getInput(env, 'judge-timeout-ms', '1200000')),
         maxTokensScanner: parsePositiveInt('max-tokens-scanner', getInput(env, 'max-tokens-scanner', '8000')),
         maxTokensJudge: parsePositiveInt('max-tokens-judge', getInput(env, 'max-tokens-judge', '32000')),
         commentMarker,
@@ -6290,7 +6292,9 @@ function isBotAuthor(user) {
 function getStatusBadge(result) {
     switch (result.status) {
         case 'OK':
-            return '✅ OK';
+            return result.truncated === true
+                ? '✅ OK ⚠️ truncated (hit its token limit — findings may be incomplete)'
+                : '✅ OK';
         case 'SKIPPED':
             // The scanner ran and affirmatively reported nothing (v0.5 semantics);
             // an empty-by-truncation response is FAILED, never SKIPPED.
@@ -7153,7 +7157,8 @@ function buildStepSummary(outcome) {
     if (outcome.scannerResults.length > 0) {
         lines.push('| Scanner model | Status |', '| --- | --- |');
         for (const result of outcome.scannerResults) {
-            lines.push(`| ${result.model} | ${result.status} |`);
+            const status = result.truncated === true ? `${result.status} (truncated)` : result.status;
+            lines.push(`| ${result.model} | ${status} |`);
         }
         lines.push('');
     }
@@ -7207,6 +7212,9 @@ async function run() {
             judgeReasoningEffort: inputs.judgeReasoningEffort,
             scannerReasoningEffort: inputs.scannerReasoningEffort,
             judgeProviderSort: inputs.judgeProviderSort ?? '(none)',
+            timeoutMs: inputs.timeoutMs,
+            scannerTimeoutMs: inputs.scannerTimeoutMs,
+            judgeTimeoutMs: inputs.judgeTimeoutMs,
         });
         // Set up GitHub config (token passed explicitly, no process.env mutation)
         const githubConfig = (0,_github_diff_js__WEBPACK_IMPORTED_MODULE_1__/* .getConfigFromEnv */ .Al)(inputs.githubToken);
@@ -7260,24 +7268,30 @@ async function run() {
             prContext,
             rescueModels: inputs.rescueModels,
             reasoningEffort: inputs.scannerReasoningEffort,
+            // Bounds every scanner call (and so the scanner phase): one stuck
+            // model can no longer hold back the judge indefinitely.
+            totalTimeoutMs: inputs.scannerTimeoutMs,
         };
         // The judge scan is a scanner-style call made by the judge model, so it
         // uses the judge's effort, provider routing and empty-retry effort floor
-        // rather than the scanners'.
+        // rather than the scanners' — and a token budget with room for that
+        // effort's reasoning share (see JUDGE_SCAN_MIN_MAX_TOKENS).
         const judgeScanConfig = {
             ...scannerConfig,
+            maxTokens: Math.max(inputs.maxTokensScanner, _review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .JUDGE_SCAN_MIN_MAX_TOKENS */ .zT),
             reasoningEffort: inputs.judgeReasoningEffort,
             providerSort: inputs.judgeProviderSort,
             emptyRetryEffort: _review_judge_js__WEBPACK_IMPORTED_MODULE_4__/* .JUDGE_EMPTY_RETRY_EFFORT */ .yJ,
         };
+        const stopHeartbeat = (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .startScannerHeartbeat */ .TJ)();
         // Judge-scan isolation: the aggregation judge must stay a pure verifier —
         // a model cannot be an honest referee of its own in-prompt findings — so
         // the judge model's own scan is a separate call whose result enters the
         // scanner-results pool like any other scanner source (see runJudgeScan).
         const judgeScanPromise = inputs.judgeScan === 'always'
-            ? (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .runJudgeScan */ .U)(judgeScanConfig, diff.combinedDiff, inputs.judgeScanModel, inputs.judgeScanRole)
+            ? (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .runJudgeScan */ .Ux)(judgeScanConfig, diff.combinedDiff, inputs.judgeScanModel, inputs.judgeScanRole)
             : undefined;
-        const scanOutcome = await (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .runScanners */ .D)(scannerConfig, diff.combinedDiff);
+        const scanOutcome = await (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .runScanners */ .D9)(scannerConfig, diff.combinedDiff);
         const coverage = scanOutcome.coverage;
         scannerResults = scanOutcome.results;
         let fallbackJudgeScanRan = false;
@@ -7287,10 +7301,11 @@ async function run() {
             const zeroSuccessful = !scannerResults.some((r) => r.success);
             if (anyUncovered || zeroSuccessful) {
                 _utils_logger_js__WEBPACK_IMPORTED_MODULE_7__/* .logger */ .v.warn('Running fallback judge scan', { anyUncovered, zeroSuccessful });
-                judgeScanResult = await (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .runJudgeScan */ .U)(judgeScanConfig, diff.combinedDiff, inputs.judgeScanModel, 'general');
+                judgeScanResult = await (0,_review_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .runJudgeScan */ .Ux)(judgeScanConfig, diff.combinedDiff, inputs.judgeScanModel, 'general');
                 fallbackJudgeScanRan = true;
             }
         }
+        stopHeartbeat();
         if (judgeScanResult) {
             scannerResults = [...scannerResults, judgeScanResult];
         }
@@ -7398,6 +7413,7 @@ async function run() {
             prContext,
             reasoningEffort: inputs.judgeReasoningEffort,
             providerSort: inputs.judgeProviderSort,
+            totalTimeoutMs: inputs.judgeTimeoutMs,
         };
         const judgeResult = await (0,_review_judge_js__WEBPACK_IMPORTED_MODULE_4__/* .runJudge */ .Rw)(judgeConfig, scannerResults, diff.combinedDiff);
         judgeTokens = judgeResult.tokensUsed;
@@ -7499,10 +7515,11 @@ __webpack_async_result__();
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 /* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
+/* harmony export */   G0: () => (/* binding */ getTokensUsed),
 /* harmony export */   HQ: () => (/* binding */ REASONING_EFFORTS),
 /* harmony export */   Ow: () => (/* binding */ callOpenRouter)
 /* harmony export */ });
-/* unused harmony exports OpenRouterHttpError, OpenRouterEmptyError */
+/* unused harmony exports OpenRouterHttpError, OpenRouterEmptyError, OpenRouterTimeBudgetError */
 /* harmony import */ var _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(893);
 /**
  * OpenRouter API Client
@@ -7563,30 +7580,83 @@ class OpenRouterHttpError extends Error {
  * budget on hidden reasoning and return an empty/absent content field.
  *
  * Always retryable — the retry loop reacts by doubling max_tokens and
- * asking the provider to suppress reasoning output.
+ * lowering the reasoning effort.
  *
  * The message surfaces verbatim in the PR comment's Sources line, so it
  * embeds finish_reason, completion_tokens, and reasoning presence/length
- * to make failures diagnosable at a glance.
+ * (plus usage-reported reasoning_tokens when known) to make failures
+ * diagnosable at a glance.
  */
 class OpenRouterEmptyError extends Error {
     retryable = true;
     finishReason;
     completionTokens;
     reasoningLength;
+    reasoningTokens;
     constructor(details) {
         const reasoningInfo = details.reasoningLength !== undefined
             ? `present (${details.reasoningLength} chars)`
             : 'absent';
+        const reasoningTokensInfo = details.reasoningTokens !== undefined
+            ? `, reasoning_tokens=${details.reasoningTokens}`
+            : '';
         super(`OpenRouter returned empty response ` +
             `(finish_reason=${details.finishReason ?? 'unknown'}, ` +
             `completion_tokens=${details.completionTokens ?? 'unknown'}, ` +
-            `reasoning=${reasoningInfo})`);
+            `reasoning=${reasoningInfo}${reasoningTokensInfo})`);
         this.name = 'OpenRouterEmptyError';
         this.finishReason = details.finishReason;
         this.completionTokens = details.completionTokens;
         this.reasoningLength = details.reasoningLength;
+        this.reasoningTokens = details.reasoningTokens;
     }
+}
+/**
+ * Error thrown when a call's total time budget (CallOptions.totalTimeoutMs)
+ * runs out — either an attempt was cut short by the budget, or not enough
+ * budget was left for the next backoff + attempt. The message embeds the last
+ * attempt's error so the Sources line stays diagnosable.
+ */
+class OpenRouterTimeBudgetError extends Error {
+    budgetMs;
+    attempts;
+    lastError;
+    constructor(budgetMs, attempts, lastError) {
+        super(`OpenRouter call hit its total timeout (${budgetMs}ms) after ` +
+            `${attempts} attempt${attempts === 1 ? '' : 's'}` +
+            (lastError ? `; last error: ${lastError.message}` : ''));
+        this.name = 'OpenRouterTimeBudgetError';
+        this.budgetMs = budgetMs;
+        this.attempts = attempts;
+        this.lastError = lastError;
+    }
+}
+/**
+ * Tokens billed across every attempt of a call that ultimately failed.
+ * callOpenRouter attaches the count to the error it throws; returns 0 for
+ * any other value.
+ */
+function getTokensUsed(error) {
+    if (error !== null && typeof error === 'object' && 'tokensUsed' in error) {
+        const value = error.tokensUsed;
+        if (typeof value === 'number' && Number.isFinite(value))
+            return value;
+    }
+    return 0;
+}
+function attachTokensUsed(error, tokensUsed) {
+    try {
+        Object.defineProperty(error, 'tokensUsed', {
+            value: tokensUsed,
+            configurable: true,
+            enumerable: false,
+            writable: true,
+        });
+    }
+    catch {
+        // A frozen/non-extensible error just loses the count — never mask it.
+    }
+    return error;
 }
 /**
  * Extract the review text from a message content field.
@@ -7700,7 +7770,15 @@ function interpretResponse(data, model, maxTokens) {
     const message = choice?.message;
     const content = extractTextContent(message?.content);
     const reasoning = typeof message?.reasoning === 'string' ? message.reasoning : undefined;
-    const hasReasoning = reasoning !== undefined && reasoning.length > 0;
+    const rawReasoningTokens = data.usage?.completion_tokens_details?.reasoning_tokens;
+    const reasoningTokens = typeof rawReasoningTokens === 'number' && Number.isFinite(rawReasoningTokens)
+        ? rawReasoningTokens
+        : undefined;
+    const hasReasoningText = reasoning !== undefined && reasoning.length > 0;
+    // Usage-reported reasoning tokens count as hidden reasoning even when the
+    // text is absent (a provider may omit it): an empty completion after real
+    // reasoning is never a legitimate "nothing to report".
+    const hasReasoning = hasReasoningText || (reasoningTokens ?? 0) > 0;
     const finishReason = choice?.finish_reason;
     const tokensUsed = data.usage?.total_tokens ?? 0;
     // Fail fast on provider content filtering: a plain (non-retryable) error —
@@ -7723,7 +7801,8 @@ function interpretResponse(data, model, maxTokens) {
         throw new OpenRouterEmptyError({
             finishReason,
             completionTokens: data.usage?.completion_tokens,
-            reasoningLength: hasReasoning ? reasoning.length : undefined,
+            reasoningLength: hasReasoningText ? reasoning.length : undefined,
+            reasoningTokens,
         });
     }
     if (finishReason === 'length') {
@@ -7740,42 +7819,89 @@ function interpretResponse(data, model, maxTokens) {
     return { content, tokensUsed, finishReason };
 }
 /**
+ * Error for a 200 response whose body carries only an `error` object (a
+ * provider failure after OpenRouter already sent the headers). Classified
+ * exactly like a non-2xx response with the embedded code.
+ */
+function errorFromBody(data) {
+    if (data.error === undefined || data.error === null)
+        return undefined;
+    if (Array.isArray(data.choices) && data.choices.length > 0)
+        return undefined;
+    const numericCode = Number(data.error.code);
+    const status = Number.isInteger(numericCode) && numericCode >= 400 && numericCode < 600
+        ? numericCode
+        : 502;
+    const detail = truncateErrorBody(typeof data.error.message === 'string' ? data.error.message : 'error in response body');
+    return new OpenRouterHttpError(status, `OpenRouter API error ${status}: ${detail}`);
+}
+/**
  * Call OpenRouter API with retry policy
  * - Retry only for 429, 5xx, network/timeout errors, and empty-content
  *   responses (OpenRouterEmptyError)
  * - 4 total attempts (1 initial + 3 retries), exponential backoff between
  *   them: 1s, 2s, 4s
+ * - Each attempt's timeout covers the whole exchange — request, headers AND
+ *   response body. (OpenRouter sends keep-alive whitespace on non-streaming
+ *   calls, so headers arrive at once and the generation happens while the
+ *   body is read; a timer cleared after fetch() would never fire.)
+ * - `options.totalTimeoutMs` bounds the whole call: attempt timeouts shrink
+ *   to the remaining budget and no attempt/backoff starts once it is spent
+ *   (OpenRouterTimeBudgetError)
  * - On 429, a Retry-After header (seconds form) is honored:
  *   max(retryAfter, backoff), capped at 30s
  * - Do not retry 400 (or any other non-429/non-5xx status), EXCEPT a 400
  *   for a request body that carried the `reasoning` parameter — that is
  *   treated as "provider rejects the reasoning field": it is dropped for
  *   all subsequent attempts (keeping the raised max_tokens) and retried
+ * - A 200 whose body is only an `error` object is classified like a non-2xx
+ *   response with the embedded code
  * - `options.reasoningEffort` is sent as `reasoning: { effort }` from the
  *   first attempt; without it, first attempts carry no reasoning field
  * - After an empty-content response, the retry doubles max_tokens
  *   (compounding, capped at 16000 — a larger configured budget is kept,
- *   never lowered) and sends `reasoning: { exclude: true, effort }` with
- *   effort = min(configured effort, options.emptyRetryEffort ?? 'low'),
- *   so reasoning models stop burning the whole budget on hidden reasoning
+ *   never lowered) and sends `reasoning: { effort }` with
+ *   effort = min(configured effort, options.emptyRetryEffort ?? 'low')
  * - `options.providerSort` is sent as `provider: { sort, allow_fallbacks: true }`
  *   on every attempt
  * - Timeouts are retried at most `options.maxTimeoutRetries` times (default 1);
  *   network, HTTP and empty-content retries keep the overall attempt budget
+ * - `tokensUsed` (on the result, or via getTokensUsed() on the thrown error)
+ *   sums the usage of every attempt that returned a body
  */
 async function callOpenRouter(config, model, messages, maxTokens, temperature = 0.3, options = {}) {
     const url = `${config.baseUrl}/chat/completions`;
     const maxAttempts = 4; // 1 initial + 3 retries
     const backoffDelays = [1000, 2000, 4000]; // 1s, 2s, 4s
-    const { reasoningEffort, providerSort } = options;
+    const { reasoningEffort, providerSort, totalTimeoutMs } = options;
     const emptyRetryEffort = resolveEmptyRetryEffort(reasoningEffort, options.emptyRetryEffort ?? 'low');
+    const callStart = Date.now();
+    const deadline = totalTimeoutMs !== undefined ? callStart + totalTimeoutMs : undefined;
+    const remainingMs = () => deadline === undefined ? Number.POSITIVE_INFINITY : deadline - Date.now();
     let currentMaxTokens = maxTokens;
-    let useReasoningExclude = false; // set after an empty-content response
+    let emptyRetry = false; // set after an empty-content response
     let reasoningRejected = false; // set after a 400 on a reasoning-carrying body
     const maxTimeoutRetries = options.maxTimeoutRetries ?? DEFAULT_MAX_TIMEOUT_RETRIES;
     let timeoutRetries = 0;
+    let tokensUsed = 0; // summed over every attempt that returned a body
+    let attemptsMade = 0;
     let lastError = null;
+    /** The final error of the call, carrying the tokens billed so far. */
+    const fail = (error) => attachTokensUsed(error, tokensUsed);
+    const budgetExhausted = () => fail(new OpenRouterTimeBudgetError(totalTimeoutMs ?? 0, attemptsMade, lastError ?? undefined));
+    /** Sleep before a retry — or fail now if the budget cannot fit it. */
+    const waitBeforeRetry = async (delayMs) => {
+        if (remainingMs() <= delayMs) {
+            throw budgetExhausted();
+        }
+        await sleep(delayMs);
+    };
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const remainingBeforeAttempt = remainingMs();
+        if (remainingBeforeAttempt <= 0) {
+            throw budgetExhausted();
+        }
+        const attemptTimeoutMs = Math.min(config.timeoutMs, remainingBeforeAttempt);
         const requestBody = {
             model,
             messages,
@@ -7783,31 +7909,32 @@ async function callOpenRouter(config, model, messages, maxTokens, temperature = 
             temperature,
         };
         if (!reasoningRejected) {
-            if (useReasoningExclude) {
-                requestBody.reasoning = { exclude: true, effort: emptyRetryEffort };
-            }
-            else if (reasoningEffort !== undefined) {
-                requestBody.reasoning = { effort: reasoningEffort };
+            const effort = emptyRetry ? emptyRetryEffort : reasoningEffort;
+            if (effort !== undefined) {
+                requestBody.reasoning = { effort };
             }
         }
         const includeReasoning = requestBody.reasoning !== undefined;
         if (providerSort !== undefined) {
             requestBody.provider = { sort: providerSort, allow_fallbacks: true };
         }
+        const attemptStart = Date.now();
+        attemptsMade++;
         try {
-            const controller = new AbortController();
-            let timeoutId;
             _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.debug(`OpenRouter request attempt ${attempt + 1}/${maxAttempts}`, {
                 model,
                 maxTokens: currentMaxTokens,
                 reasoningEffort: requestBody.reasoning?.effort,
-                excludeReasoning: requestBody.reasoning?.exclude === true,
                 providerSort,
+                attemptTimeoutMs,
             });
-            let response;
+            // One timer covers the request, the headers AND the body read: the
+            // abort signal must stay armed until the JSON is fully parsed.
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), attemptTimeoutMs);
+            let data;
             try {
-                timeoutId = setTimeout(() => controller.abort(), config.timeoutMs);
-                response = await fetch(url, {
+                const response = await fetch(url, {
                     method: 'POST',
                     headers: {
                         'Authorization': `Bearer ${config.apiKey}`,
@@ -7816,24 +7943,43 @@ async function callOpenRouter(config, model, messages, maxTokens, temperature = 
                     body: JSON.stringify(requestBody),
                     signal: controller.signal,
                 });
+                if (!response.ok) {
+                    const errorText = truncateErrorBody(await response.text());
+                    const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response) : undefined;
+                    throw new OpenRouterHttpError(response.status, `OpenRouter API error ${response.status}: ${errorText}`, retryAfterMs);
+                }
+                data = (await response.json());
             }
             finally {
-                // Always clear the abort timer — even when fetch rejects —
-                // otherwise the pending timer keeps the process alive.
+                // Always clear the abort timer — even when fetch or the body read
+                // rejects — otherwise the pending timer keeps the process alive.
                 clearTimeout(timeoutId);
             }
-            if (!response.ok) {
-                const errorText = truncateErrorBody(await response.text());
-                const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response) : undefined;
-                throw new OpenRouterHttpError(response.status, `OpenRouter API error ${response.status}: ${errorText}`, retryAfterMs);
+            tokensUsed += data.usage?.total_tokens ?? 0;
+            const bodyError = errorFromBody(data);
+            if (bodyError !== undefined) {
+                throw bodyError;
             }
-            const data = (await response.json());
-            return interpretResponse(data, model, currentMaxTokens);
+            const result = interpretResponse(data, model, currentMaxTokens);
+            return { ...result, tokensUsed };
         }
         catch (error) {
             lastError = error instanceof Error ? error : new Error(String(error));
             const isLastAttempt = attempt >= maxAttempts - 1;
             const backoffDelay = backoffDelays[attempt] ?? 4000;
+            const retryLog = {
+                model,
+                attempt: attempt + 1,
+                maxAttempts,
+                attemptDurationMs: Date.now() - attemptStart,
+                elapsedMs: Date.now() - callStart,
+                ...(deadline !== undefined ? { remainingBudgetMs: Math.max(0, remainingMs()) } : {}),
+            };
+            // A timeout caused by the shrunken, budget-limited attempt timer is the
+            // budget running out — not an ordinary (retryable) timeout.
+            if (isTimeoutError(lastError) && attemptTimeoutMs < config.timeoutMs) {
+                throw budgetExhausted();
+            }
             // Our own HTTP-status errors are classified by status only — they
             // must never be re-classified as network/timeout errors based on
             // whatever the upstream body happened to contain.
@@ -7846,72 +7992,69 @@ async function callOpenRouter(config, model, messages, maxTokens, temperature = 
                 // without `reasoning` stays non-retryable as before.
                 if (lastError.status === 400 && includeReasoning && !isLastAttempt) {
                     reasoningRejected = true;
-                    _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn('OpenRouter rejected the reasoning parameter (400), retrying without it', {
-                        attempt: attempt + 1,
-                        delay: backoffDelay,
-                        maxTokens: currentMaxTokens,
-                    });
-                    await sleep(backoffDelay);
+                    _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn('OpenRouter rejected the reasoning parameter (400), retrying without it', { ...retryLog, delay: backoffDelay, maxTokens: currentMaxTokens });
+                    await waitBeforeRetry(backoffDelay);
                     continue;
                 }
                 if (!lastError.retryable || isLastAttempt) {
-                    throw lastError;
+                    throw fail(lastError);
                 }
                 let delayMs = backoffDelay;
                 if (lastError.retryAfterMs !== undefined) {
                     delayMs = Math.min(Math.max(lastError.retryAfterMs, backoffDelay), MAX_RETRY_DELAY_MS);
                 }
                 _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn(`OpenRouter retryable error ${lastError.status}, retrying...`, {
-                    attempt: attempt + 1,
+                    ...retryLog,
                     delay: delayMs,
                 });
-                await sleep(delayMs);
+                await waitBeforeRetry(delayMs);
                 continue;
             }
             // Empty-content responses are retryable: double the token budget
             // (the usual cause is a reasoning model burning all of max_tokens
-            // on hidden reasoning) and ask the provider to suppress reasoning
-            // on the next attempt. The doubling compounds across consecutive
-            // empty retries, capped at EMPTY_RETRY_MAX_TOKENS_CAP — but a budget
-            // that already exceeds the cap is kept rather than cut.
+            // on hidden reasoning) and lower the reasoning effort on the next
+            // attempt. The doubling compounds across consecutive empty retries,
+            // capped at EMPTY_RETRY_MAX_TOKENS_CAP — but a budget that already
+            // exceeds the cap is kept rather than cut. Repeating a request is not
+            // futile: sampling and provider routing differ between attempts.
             if (lastError instanceof OpenRouterEmptyError) {
                 if (isLastAttempt) {
-                    throw lastError;
+                    throw fail(lastError);
                 }
                 currentMaxTokens = Math.max(currentMaxTokens, Math.min(currentMaxTokens * 2, EMPTY_RETRY_MAX_TOKENS_CAP));
-                useReasoningExclude = true;
+                emptyRetry = true;
                 _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn('OpenRouter returned empty content, retrying with adjusted request', {
+                    ...retryLog,
                     error: lastError.message,
-                    attempt: attempt + 1,
                     delay: backoffDelay,
                     nextMaxTokens: currentMaxTokens,
-                    excludeReasoning: !reasoningRejected,
+                    nextReasoningEffort: reasoningRejected ? '(dropped)' : emptyRetryEffort,
                 });
-                await sleep(backoffDelay);
+                await waitBeforeRetry(backoffDelay);
                 continue;
             }
             // Timeouts have their own, tighter retry limit: each one already cost
             // a full timeoutMs.
             if (isTimeoutError(lastError) && timeoutRetries >= maxTimeoutRetries) {
-                throw lastError;
+                throw fail(lastError);
             }
             // Retry for timeout (AbortError) or network errors
             if ((isTimeoutError(lastError) || isNetworkError(lastError)) && !isLastAttempt) {
                 if (isTimeoutError(lastError))
                     timeoutRetries++;
                 _utils_logger_js__WEBPACK_IMPORTED_MODULE_0__/* .logger */ .v.warn(`OpenRouter network/timeout error, retrying...`, {
+                    ...retryLog,
                     error: lastError.message,
-                    attempt: attempt + 1,
                     delay: backoffDelay,
                 });
-                await sleep(backoffDelay);
+                await waitBeforeRetry(backoffDelay);
                 continue;
             }
             // Not retryable or max attempts reached
-            throw lastError;
+            throw fail(lastError);
         }
     }
-    throw lastError ?? new Error('OpenRouter request failed after retries');
+    throw fail(lastError ?? new Error('OpenRouter request failed after retries'));
 }
 
 
@@ -8112,6 +8255,7 @@ async function runJudge(config, scannerResults, diff) {
             reasoningEffort: config.reasoningEffort,
             providerSort: config.providerSort,
             emptyRetryEffort: JUDGE_EMPTY_RETRY_EFFORT,
+            totalTimeoutMs: config.totalTimeoutMs,
         });
         const durationMs = Math.round(performance.now() - start);
         const truncated = finishReason === 'length';
@@ -8153,7 +8297,8 @@ async function runJudge(config, scannerResults, diff) {
         _utils_logger_js__WEBPACK_IMPORTED_MODULE_2__/* .logger */ .v.error('Judge failed', { error: errorMessage, durationMs });
         return {
             output: `Review aggregation failed: ${errorMessage}`,
-            tokensUsed: 0,
+            // A failed call still billed every attempt that returned a body.
+            tokensUsed: (0,_openrouter_client_js__WEBPACK_IMPORTED_MODULE_0__/* .getTokensUsed */ .G0)(error),
             durationMs,
             success: false,
             error: errorMessage,
@@ -8529,9 +8674,12 @@ Produce a JSON array of findings that:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 /* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
-/* harmony export */   D: () => (/* binding */ runScanners),
-/* harmony export */   U: () => (/* binding */ runJudgeScan)
+/* harmony export */   D9: () => (/* binding */ runScanners),
+/* harmony export */   TJ: () => (/* binding */ startScannerHeartbeat),
+/* harmony export */   Ux: () => (/* binding */ runJudgeScan),
+/* harmony export */   zT: () => (/* binding */ JUDGE_SCAN_MIN_MAX_TOKENS)
 /* harmony export */ });
+/* unused harmony export SCANNER_HEARTBEAT_INTERVAL_MS */
 /* harmony import */ var _openrouter_client_js__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(842);
 /* harmony import */ var _prompts_js__WEBPACK_IMPORTED_MODULE_1__ = __nccwpck_require__(963);
 /* harmony import */ var _utils_logger_js__WEBPACK_IMPORTED_MODULE_2__ = __nccwpck_require__(893);
@@ -8543,6 +8691,29 @@ Produce a JSON array of findings that:
 
 
 
+/** Interval of the "which scanners are still running" progress log. */
+const SCANNER_HEARTBEAT_INTERVAL_MS = 30000;
+/** Scanner calls currently in flight, for the progress heartbeat. */
+const inFlight = new Map();
+let nextInFlightId = 0;
+/**
+ * Log every `intervalMs` which scanner calls (regular, rescue, judge scan) are
+ * still running and for how long — with many parallel models this is the only
+ * way to see which one a slow run is waiting for. Returns a stop function.
+ */
+function startScannerHeartbeat(intervalMs = SCANNER_HEARTBEAT_INTERVAL_MS) {
+    const timer = setInterval(() => {
+        if (inFlight.size === 0)
+            return;
+        const now = Date.now();
+        _utils_logger_js__WEBPACK_IMPORTED_MODULE_2__/* .logger */ .v.info('Scanner progress', {
+            pending: [...inFlight.values()].map((s) => `${s.model} (${s.role}, ${Math.round((now - s.startedAt) / 1000)}s)`),
+        });
+    }, intervalMs);
+    // Never keep the process alive just for progress logging.
+    timer.unref?.();
+    return () => clearInterval(timer);
+}
 /** A result counts toward role coverage when the scanner genuinely ran. */
 function isCovering(result) {
     return result.status === 'OK' || result.status === 'SKIPPED';
@@ -8555,6 +8726,8 @@ async function runSingleScanner(config, model, role, diff, options) {
     const reportedModel = options?.reportedModel ?? model;
     const originProps = options?.origin !== undefined ? { origin: options.origin } : {};
     _utils_logger_js__WEBPACK_IMPORTED_MODULE_2__/* .logger */ .v.info(`Scanner started: ${reportedModel}`, { role, ...originProps });
+    const inFlightId = nextInFlightId++;
+    inFlight.set(inFlightId, { model: reportedModel, role, startedAt: Date.now() });
     try {
         const messages = [
             { role: 'system', content: (0,_prompts_js__WEBPACK_IMPORTED_MODULE_1__/* .buildScannerSystemPrompt */ .eM)(config.language, role) },
@@ -8564,6 +8737,7 @@ async function runSingleScanner(config, model, role, diff, options) {
             reasoningEffort: config.reasoningEffort,
             providerSort: config.providerSort,
             emptyRetryEffort: config.emptyRetryEffort,
+            totalTimeoutMs: config.totalTimeoutMs,
         });
         const durationMs = Math.round(performance.now() - start);
         const trimmed = content.trim();
@@ -8595,12 +8769,15 @@ async function runSingleScanner(config, model, role, diff, options) {
             };
         }
         const status = trimmed === 'NO_FINDINGS' || trimmed.length === 0 ? 'SKIPPED' : 'OK';
+        // Partial findings stay usable, but the cut must stay visible.
+        const truncatedProps = status === 'OK' && finishReason === 'length' ? { truncated: true } : {};
         _utils_logger_js__WEBPACK_IMPORTED_MODULE_2__/* .logger */ .v.info(`Scanner finished: ${reportedModel}`, {
             role,
             status,
             tokensUsed,
             durationMs,
             outputLength: content.length,
+            ...truncatedProps,
             ...originProps,
         });
         return {
@@ -8611,6 +8788,7 @@ async function runSingleScanner(config, model, role, diff, options) {
             durationMs,
             success: true,
             status,
+            ...truncatedProps,
             ...originProps,
         };
     }
@@ -8629,13 +8807,17 @@ async function runSingleScanner(config, model, role, diff, options) {
             model: reportedModel,
             role,
             output: '',
-            tokensUsed: 0,
+            // A failed call still billed every attempt that returned a body.
+            tokensUsed: (0,_openrouter_client_js__WEBPACK_IMPORTED_MODULE_0__/* .getTokensUsed */ .G0)(error),
             durationMs,
             success: false,
             status: 'FAILED',
             error: errorMessage,
             ...originProps,
         };
+    }
+    finally {
+        inFlight.delete(inFlightId);
     }
 }
 /**
@@ -8747,16 +8929,25 @@ async function runScanners(config, diff) {
     return { results, coverage };
 }
 /**
+ * Minimum max_tokens for the judge scan. It runs at the judge's (high) effort,
+ * and budget-based models reserve effort × max_tokens for reasoning (high ≈
+ * 80%): on the 8000 scanner default only ~1600 tokens would remain for the
+ * review, so the first attempt routinely came back empty and the retry grew
+ * the budget to 16000 anyway. Starting there skips that wasted attempt.
+ */
+const JUDGE_SCAN_MIN_MAX_TOKENS = 16000;
+/**
  * Run the judge model as an ISOLATED scanner-style pass over the diff.
  *
  * The aggregation judge must stay a pure verifier; a model cannot be an honest
  * referee of its own in-prompt findings, so the judge model's own scan is
  * isolated in its own call and treated like any other scanner source.
  *
- * Uses the scanner system prompt for `role` and the scanner token budget from
- * `config.maxTokens` — NOT the judge budget. Reasoning effort, provider sort
- * and the empty-retry effort cap also come from `config`, so callers pass a
- * config carrying the judge's settings.
+ * Uses the scanner system prompt for `role` and the token budget from
+ * `config.maxTokens` — NOT the judge budget. Reasoning effort, provider sort,
+ * the empty-retry effort cap and the time budget also come from `config`, so
+ * callers pass a config carrying the judge's settings (index.ts raises its
+ * maxTokens to JUDGE_SCAN_MIN_MAX_TOKENS).
  */
 async function runJudgeScan(config, diff, model, role) {
     return runSingleScanner(config, model, role, diff, {

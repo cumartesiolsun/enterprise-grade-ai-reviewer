@@ -176,6 +176,18 @@ describe('buildCommentBody', () => {
     expect(body).toContain('`model-a` (general): ✅ OK');
   });
 
+  it('flags a truncated OK scanner in its badge', () => {
+    const scannerResults = [
+      makeScannerResult({ model: 'qwen/q', status: 'OK', truncated: true }),
+    ];
+    const body = buildCommentBody(
+      makeReviewCommentData({ scannerResults }),
+      DEFAULT_MARKER
+    );
+
+    expect(body).toContain('`qwen/q` (general): ✅ OK ⚠️ truncated');
+  });
+
   it('shows SKIPPED badge for skipped scanners', () => {
     const scannerResults = [makeScannerResult({ model: 'model-b', status: 'SKIPPED' })];
     const body = buildCommentBody(

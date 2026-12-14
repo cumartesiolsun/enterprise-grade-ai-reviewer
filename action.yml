@@ -53,11 +53,30 @@ inputs:
     default: '80000'
   timeout-ms:
     description: >-
-      Timeout for each API call attempt in milliseconds. Every call (scanners,
-      judge scan, aggregation judge) retries a timeout at most once; 429/5xx,
-      network and empty-response retries keep the full budget (up to 3).
+      Timeout for each API call attempt in milliseconds, covering the request
+      and the full response body. Every call (scanners, judge scan,
+      aggregation judge) retries a timeout at most once; 429/5xx, network and
+      empty-response retries keep the full budget (up to 3). The per-call
+      totals below cap every attempt chain.
     required: false
     default: '600000'
+  scanner-timeout-ms:
+    description: >-
+      Wall-clock budget in milliseconds for one scanner call — regular
+      scanners, the rescue pass and the judge scan — including every retry
+      and backoff. Attempt timeouts shrink to the remaining budget; a scanner
+      that runs out is reported FAILED, so one slow model cannot hold back
+      the review. Since all scanners start together, this also bounds the
+      main scanner phase.
+    required: false
+    default: '600000'
+  judge-timeout-ms:
+    description: >-
+      Wall-clock budget in milliseconds for the aggregation judge call,
+      including every retry and backoff. Running out fails the action
+      (fail-closed), like any other judge failure.
+    required: false
+    default: '1200000'
   max-tokens-scanner:
     description: >-
       Maximum tokens for scanner responses, including reasoning tokens on
